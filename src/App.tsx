@@ -12,7 +12,14 @@ import type {
   ProgressRecord,
   UserSession,
 } from './types';
-import { supabaseClient } from './lib/supabase';
+import {
+  formatSupabaseError,
+  isSupabaseNetworkError,
+  isSupabasePermissionError,
+  SUPABASE_CONFIG_ERROR,
+  SUPABASE_PERMISSIONS_SQL,
+  supabaseClient,
+} from './lib/supabase';
 import { LoginView } from './components/LoginView';
 import { TopBar, type NavItem } from './components/TopBar';
 import { AdminDashboard, type AdminTab } from './components/AdminDashboard';
@@ -28,7 +35,6 @@ const ADMIN_NAV: NavItem[] = [
   { id: 'cours', label: 'Gestion des cours' },
   { id: 'utilisateurs', label: 'Utilisateurs' },
   { id: 'resultats', label: 'Résultats' },
-  { id: 'code', label: 'Code maintenance' },
 ];
 
 const LEARNER_NAV: NavItem[] = [
@@ -69,6 +75,9 @@ export default function App() {
   const [pendingRequests, setPendingRequests] = useState<EnrollmentRequest[]>([]);
 
   const [loadingData, setLoadingData] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [needsSqlPermissions, setNeedsSqlPermissions] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifLoading, setNotifLoading] = useState(false);
 
@@ -84,7 +93,13 @@ export default function App() {
 
   const loadAllData = useCallback(async (activeUser: UserSession | null) => {
     if (!activeUser) return;
+    if (SUPABASE_CONFIG_ERROR) {
+      setConnectionError(SUPABASE_CONFIG_ERROR);
+      return;
+    }
     setLoadingData(true);
+    setConnectionError(null);
+    setNeedsSqlPermissions(false);
 
     try {
       const [coursesRes, enrollmentsRes, profilesRes, progressRes] = await Promise.all([
@@ -96,6 +111,21 @@ export default function App() {
         supabaseClient.from('profiles').select('*').order('full_name', { ascending: true }),
         supabaseClient.from('progress').select('*').order('completed_at', { ascending: false }),
       ]);
+
+      const firstError =
+        coursesRes.error || enrollmentsRes.error || profilesRes.error || progressRes.error;
+      if (firstError) {
+        setConnectionError(formatSupabaseError(firstError.message));
+        const isPerm = isSupabasePermissionError(firstError.message);
+        if (isPerm) setNeedsSqlPermissions(true);
+        if (
+          isPerm ||
+          isSupabaseNetworkError(firstError.message) ||
+          firstError.message.toLowerCase().includes('invalid api key')
+        ) {
+          return;
+        }
+      }
 
       const loadedCourses: Course[] = (coursesRes.data as Course[] | null) || [];
       const loadedProfiles: Profile[] = (profilesRes.data as Profile[] | null) || [];
@@ -351,7 +381,52 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-8">
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-8 space-y-6">
+        {connectionError && (
+          <div
+            role="alert"
+            className="bg-[#fdf2f1] border border-[#f0c9c5] rounded-xl p-4 sm:p-5 space-y-3 text-sm text-[#8d2419]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1 max-w-4xl">
+                <p className="font-bold">Connexion à la base Supabase impossible</p>
+                <p className="text-xs leading-relaxed">{connectionError}</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {needsSqlPermissions && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(SUPABASE_PERMISSIONS_SQL);
+                        setCopiedSql(true);
+                        setTimeout(() => setCopiedSql(false), 2000);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className="h-9 px-3.5 rounded-lg border border-[#e3b2ad] bg-white hover:bg-[#fff8f7] text-[#8d2419] text-xs font-bold whitespace-nowrap cursor-pointer"
+                  >
+                    {copiedSql ? 'Script SQL copié' : 'Copier le script SQL'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void loadAllData(user)}
+                  className="h-9 px-4 rounded-lg bg-[#c0392b] hover:bg-[#992d22] text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                >
+                  Réessayer
+                </button>
+              </div>
+            </div>
+            {needsSqlPermissions && (
+              <pre className="p-3 rounded-lg bg-[#1c2427] text-[#e7f2f3] text-[11px] font-mono-tabular overflow-x-auto leading-relaxed">
+                <code>{SUPABASE_PERMISSIONS_SQL}</code>
+              </pre>
+            )}
+          </div>
+        )}
+
         {loadingData && courses.length === 0 ? (
           <div className="bg-white border border-[#dce7e9] rounded-xl p-10 text-center text-sm text-[#6f7d81]">
             Chargement des données de la plateforme...
