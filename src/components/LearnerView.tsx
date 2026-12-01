@@ -1,6 +1,21 @@
 import React, { useMemo, useState } from 'react';
-import { Search, ArrowLeft, Lock, Clock, Play, Send, X } from 'lucide-react';
-import type { Course, UserSession } from '../types';
+import {
+  Search,
+  ArrowLeft,
+  Lock,
+  Clock,
+  Play,
+  Send,
+  X,
+  Award,
+  ShieldCheck,
+  Compass,
+  Trophy,
+  Star,
+  Zap,
+} from 'lucide-react';
+import type { Course, ProgressRecord, UserSession } from '../types';
+import { downloadCourseCertificatePng } from '../lib/certificate';
 
 export type LearnerTab = 'dashboard' | 'catalogue' | 'mes-formations';
 
@@ -10,11 +25,19 @@ interface LearnerViewProps {
   courses: Course[];
   userEnrollments: number[];
   userPendingRequests: number[];
+  learnerProgress: ProgressRecord[];
   onLaunchCourse: (course: Course) => void;
   onRequestEnrollment: (courseId: number, reason: string) => Promise<{ error?: string }>;
 }
 
-const THEMES = ['Management', 'Communication', 'Commerciale', 'Relation client', 'Soft skills'];
+const THEMES = [
+  'Toutes',
+  'Management',
+  'Communication',
+  'Commerciale',
+  'Relation client',
+  'Soft skills',
+];
 
 export const LearnerView: React.FC<LearnerViewProps> = ({
   activeTab,
@@ -22,12 +45,14 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   courses,
   userEnrollments,
   userPendingRequests,
+  learnerProgress,
   onLaunchCourse,
   onRequestEnrollment,
 }) => {
-  const [currentTheme, setCurrentTheme] = useState('Management');
+  const [currentTheme, setCurrentTheme] = useState('Toutes');
   const [catalogueSearch, setCatalogueSearch] = useState('');
   const [formationsSearch, setFormationsSearch] = useState('');
+  const [formationsFilter, setFormationsFilter] = useState<'all' | 'todo' | 'done'>('all');
   const [selectedCourseId, setSelectedCourseId] = useState<number | null>(null);
 
   // Enrollment request modal
@@ -41,23 +66,58 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     [courses]
   );
 
-  // Dashboard stats
-  const assignedCourses = useMemo(
-    () => publishedCourses.filter((c) => userEnrollments.includes(c.id)),
+  // Formations accessibles directement par le collaborateur : affectées + obligatoires
+  const myCourses = useMemo(
+    () =>
+      publishedCourses.filter(
+        (c) => userEnrollments.includes(c.id) || c.visibility_mode === 'mandatory'
+      ),
     [publishedCourses, userEnrollments]
   );
-  const completedCount = useMemo(
-    () => assignedCourses.filter((c) => c.progress === 100).length,
-    [assignedCourses]
+
+  // Tous les cours visibles dans le catalogue pour ce collaborateur
+  const visibleCataloguePool = useMemo(
+    () =>
+      publishedCourses.filter(
+        (c) => c.visibility_mode !== 'assigned_only' || userEnrollments.includes(c.id)
+      ),
+    [publishedCourses, userEnrollments]
   );
+
+  const completedCourses = useMemo(
+    () => publishedCourses.filter((c) => c.progress === 100),
+    [publishedCourses]
+  );
+  const completedCount = completedCourses.length;
+  const myCompletedCount = useMemo(
+    () => myCourses.filter((c) => c.progress === 100).length,
+    [myCourses]
+  );
+
   const globalPct = useMemo(
     () =>
-      assignedCourses.length > 0
-        ? Math.round((completedCount / assignedCourses.length) * 100)
+      myCourses.length > 0
+        ? Math.round((myCompletedCount / myCourses.length) * 100)
         : 0,
-    [assignedCourses.length, completedCount]
+    [myCourses.length, myCompletedCount]
   );
-  const niveau = Math.min(5, 1 + Math.floor(completedCount / 3));
+
+  const scoredProgress = useMemo(
+    () => learnerProgress.filter((p) => p.completed && typeof p.score === 'number'),
+    [learnerProgress]
+  );
+  const avgScore = useMemo(() => {
+    if (scoredProgress.length === 0) return null;
+    const sum = scoredProgress.reduce((acc, p) => acc + Number(p.score || 0), 0);
+    return Math.round(sum / scoredProgress.length);
+  }, [scoredProgress]);
+  const highScoreCount = useMemo(
+    () => scoredProgress.filter((p) => Number(p.score || 0) >= 80).length,
+    [scoredProgress]
+  );
+
+  const points = completedCount * 100 + highScoreCount * 25;
+  const niveau = Math.min(5, 1 + Math.floor(points / 300));
   const niveauLabels: Record<number, string> = {
     1: 'Débutant',
     2: 'En développement',
@@ -65,44 +125,127 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     4: 'Avancé',
     5: 'Expert',
   };
-  const points = completedCount * 100;
 
   const themeStats = useMemo(() => {
-    return THEMES.map((theme) => {
-      const tc = assignedCourses.filter((c) => c.theme === theme);
+    return THEMES.filter((t) => t !== 'Toutes').map((theme) => {
+      const tc = myCourses.filter((c) => c.theme === theme);
       const done = tc.filter((c) => c.progress === 100).length;
       const pct = tc.length > 0 ? Math.round((done / tc.length) * 100) : 0;
       return { theme, total: tc.length, done, pct };
     });
-  }, [assignedCourses]);
+  }, [myCourses]);
+
+  // Badges & Gamification calculés sur les données réelles
+  const badges = useMemo(() => {
+    const completedThemes = new Set(completedCourses.map((c) => c.theme)).size;
+    const mandatoryList = publishedCourses.filter((c) => c.visibility_mode === 'mandatory');
+    const mandatoryDone = mandatoryList.filter((c) => c.progress === 100).length;
+
+    return [
+      {
+        id: 'first-step',
+        title: 'Premier pas',
+        desc: 'Terminer votre première formation',
+        progressText: `${Math.min(completedCount, 1)}/1`,
+        unlocked: completedCount >= 1,
+        Icon: Zap,
+      },
+      {
+        id: 'excellence',
+        title: 'Excellence',
+        desc: 'Obtenir au moins 80% à une évaluation',
+        progressText: `${Math.min(highScoreCount, 1)}/1`,
+        unlocked: highScoreCount >= 1,
+        Icon: Star,
+      },
+      {
+        id: 'versatile',
+        title: 'Polyvalent',
+        desc: 'Valider 2 thématiques différentes',
+        progressText: `${Math.min(completedThemes, 2)}/2`,
+        unlocked: completedThemes >= 2,
+        Icon: Compass,
+      },
+      {
+        id: 'compliance',
+        title: 'Conformité',
+        desc: 'Valider toutes les formations obligatoires',
+        progressText:
+          mandatoryList.length > 0
+            ? `${mandatoryDone}/${mandatoryList.length}`
+            : '0/0',
+        unlocked: mandatoryList.length > 0 && mandatoryDone === mandatoryList.length,
+        Icon: ShieldCheck,
+      },
+      {
+        id: 'regular',
+        title: 'Assiduité',
+        desc: 'Terminer 3 formations sur la plateforme',
+        progressText: `${Math.min(completedCount, 3)}/3`,
+        unlocked: completedCount >= 3,
+        Icon: Award,
+      },
+      {
+        id: 'expert',
+        title: 'Expert Connecteo',
+        desc: 'Terminer 5 formations avec succès',
+        progressText: `${Math.min(completedCount, 5)}/5`,
+        unlocked: completedCount >= 5,
+        Icon: Trophy,
+      },
+    ];
+  }, [completedCourses, completedCount, highScoreCount, publishedCourses]);
+
+  const unlockedBadgesCount = useMemo(
+    () => badges.filter((b) => b.unlocked).length,
+    [badges]
+  );
 
   // Catalogue filtered
+  const themeCounts = useMemo(() => {
+    const counts: Record<string, number> = { Toutes: visibleCataloguePool.length };
+    THEMES.filter((t) => t !== 'Toutes').forEach((t) => {
+      counts[t] = visibleCataloguePool.filter((c) => c.theme === t).length;
+    });
+    return counts;
+  }, [visibleCataloguePool]);
+
   const catalogueCourses = useMemo(() => {
     const q = catalogueSearch.trim().toLowerCase();
-    return publishedCourses.filter(
-      (c) =>
-        c.theme === currentTheme &&
-        c.visibility_mode !== 'assigned_only' &&
-        (!q ||
-          c.title.toLowerCase().includes(q) ||
-          (c.description || '').toLowerCase().includes(q))
-    );
-  }, [publishedCourses, currentTheme, catalogueSearch]);
+    return visibleCataloguePool.filter((c) => {
+      if (currentTheme !== 'Toutes' && c.theme !== currentTheme) return false;
+      if (
+        q &&
+        !c.title.toLowerCase().includes(q) &&
+        !(c.description || '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [visibleCataloguePool, currentTheme, catalogueSearch]);
 
   const selectedCourse = useMemo(
     () => publishedCourses.find((c) => c.id === selectedCourseId) || null,
     [publishedCourses, selectedCourseId]
   );
 
-  const filteredAssigned = useMemo(() => {
+  const filteredMyCourses = useMemo(() => {
     const q = formationsSearch.trim().toLowerCase();
-    return assignedCourses.filter(
-      (c) =>
-        !q ||
-        c.title.toLowerCase().includes(q) ||
-        (c.description || '').toLowerCase().includes(q)
-    );
-  }, [assignedCourses, formationsSearch]);
+    return myCourses.filter((c) => {
+      const done = c.progress === 100;
+      if (formationsFilter === 'todo' && done) return false;
+      if (formationsFilter === 'done' && !done) return false;
+      if (
+        q &&
+        !c.title.toLowerCase().includes(q) &&
+        !(c.description || '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [myCourses, formationsSearch, formationsFilter]);
 
   const handleSendRequest = async () => {
     if (!requestCourse) return;
@@ -127,13 +270,19 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
       {/* TABLEAU DE BORD APPRENANT */}
       {activeTab === 'dashboard' && (
         <div className="space-y-6">
-          <div>
-            <h1 className="text-2xl font-black tracking-tight text-[#096475]">
-              Tableau de bord · {user.name}
-            </h1>
-            <p className="text-sm text-[#66757a] mt-1">
-              Suivez votre progression et vos parcours en cours.
-            </p>
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <h1 className="text-2xl font-black tracking-tight text-[#096475]">
+                Tableau de bord · {user.name}
+              </h1>
+              <p className="text-sm text-[#66757a] mt-1">
+                Suivez votre progression, vos badges de compétences et vos résultats certifiés.
+              </p>
+            </div>
+            <div className="text-xs font-semibold text-[#5d6c71] tabular-nums">
+              {unlockedBadgesCount} / {badges.length} badges débloqués ·{' '}
+              {avgScore != null ? `Score moyen ${avgScore}%` : 'Aucune évaluation notée'}
+            </div>
           </div>
 
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -151,34 +300,34 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 {points}
               </p>
               <p className="text-xs text-[#748186] mt-1 tabular-nums">
-                Prochain palier : {(Math.floor(points / 500) + 1) * 500} pts
+                Prochain palier : {(Math.floor(points / 300) + 1) * 300} pts
               </p>
             </div>
 
             <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Formations</p>
+              <p className="text-xs font-semibold text-[#6f7d81]">Mes parcours</p>
               <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {completedCount} / {assignedCourses.length}
+                {myCompletedCount} / {myCourses.length}
               </p>
               <p className="text-xs text-[#748186] mt-1 tabular-nums">
-                {Math.max(0, assignedCourses.length - completedCount)} restante(s)
+                {Math.max(0, myCourses.length - myCompletedCount)} à compléter
               </p>
             </div>
 
             <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Modules validés</p>
+              <p className="text-xs font-semibold text-[#6f7d81]">Score moyen</p>
               <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {completedCount}
+                {avgScore != null ? `${avgScore}%` : '—'}
               </p>
-              <p className="text-xs text-[#748186] mt-1">
-                {completedCount > 0 ? 'Parcours actif' : 'Aucun module terminé'}
+              <p className="text-xs text-[#748186] mt-1 tabular-nums">
+                {completedCount} formation(s) validée(s)
               </p>
             </div>
           </div>
 
           <div className="bg-white border border-[#dce7e9] rounded-xl p-5 flex flex-wrap items-center gap-4">
             <span className="text-sm font-bold text-[#243238] min-w-[160px]">
-              Progression globale
+              Progression sur mes parcours
             </span>
             <div className="flex-1 h-2.5 bg-[#edf3f4] rounded-full overflow-hidden min-w-[180px]">
               <div
@@ -191,27 +340,177 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
             </span>
           </div>
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl p-6 space-y-4">
-            <h2 className="text-base font-bold text-[#096475]">
-              Avancement par thématique
-            </h2>
-            <div className="space-y-3">
-              {themeStats.map((st) => (
-                <div key={st.theme} className="space-y-1">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-[#243238]">{st.theme}</span>
-                    <span className="font-mono-tabular text-[#5d6c71]">
-                      {st.done}/{st.total} · {st.pct}%
-                    </span>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Avancement par thématique */}
+            <div className="lg:col-span-5 bg-white border border-[#dce7e9] rounded-xl p-6 space-y-4">
+              <h2 className="text-base font-bold text-[#096475]">
+                Avancement par thématique
+              </h2>
+              <div className="space-y-3.5">
+                {themeStats.map((st) => (
+                  <div key={st.theme} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[#243238]">{st.theme}</span>
+                      <span className="font-mono-tabular text-[#5d6c71]">
+                        {st.done}/{st.total} · {st.pct}%
+                      </span>
+                    </div>
+                    <div className="h-2 bg-[#edf3f4] rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#096475] rounded-full transition-all"
+                        style={{ width: `${st.pct}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="h-2 bg-[#edf3f4] rounded-full overflow-hidden">
+                ))}
+              </div>
+            </div>
+
+            {/* Badges & Gamification */}
+            <div className="lg:col-span-7 bg-white border border-[#dce7e9] rounded-xl p-6 space-y-4">
+              <div className="flex items-center justify-between gap-4">
+                <h2 className="text-base font-bold text-[#096475]">
+                  Badges et distinctions
+                </h2>
+                <span className="text-xs font-bold text-[#5d6c71] tabular-nums">
+                  {unlockedBadgesCount} / {badges.length} obtenu(s)
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {badges.map((b) => {
+                  const Icon = b.Icon;
+                  return (
                     <div
-                      className="h-full bg-[#096475] rounded-full transition-all"
-                      style={{ width: `${st.pct}%` }}
-                    />
-                  </div>
-                </div>
-              ))}
+                      key={b.id}
+                      className={`p-3.5 rounded-lg border flex items-start gap-3 transition-colors ${
+                        b.unlocked
+                          ? 'bg-[#f4fbfa] border-[#9fd8d5]'
+                          : 'bg-[#fafcfd] border-[#e8eff1] opacity-70'
+                      }`}
+                    >
+                      <div
+                        className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                          b.unlocked
+                            ? 'bg-[#00afa9] text-white'
+                            : 'bg-[#e6eef0] text-[#748186]'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-xs font-bold text-[#243238] truncate">
+                            {b.title}
+                          </p>
+                          <span
+                            className={`text-[11px] font-mono-tabular font-bold shrink-0 ${
+                              b.unlocked ? 'text-[#096475]' : 'text-[#748186]'
+                            }`}
+                          >
+                            {b.progressText}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#5d6c71] mt-0.5 leading-snug">
+                          {b.desc}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Mes résultats & certificats */}
+          <div className="bg-white border border-[#dce7e9] rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#edf3f4] flex items-center justify-between gap-4">
+              <h2 className="text-base font-bold text-[#096475]">
+                Historique de mes résultats
+              </h2>
+              <span className="text-xs text-[#6f7d81] tabular-nums">
+                {learnerProgress.length} résultat(s)
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
+                    <th className="py-3 px-4 font-bold">Formation</th>
+                    <th className="py-3 px-4 font-bold">Thématique</th>
+                    <th className="py-3 px-4 font-bold">Statut</th>
+                    <th className="py-3 px-4 font-bold text-right">Score</th>
+                    <th className="py-3 px-4 font-bold">Date de validation</th>
+                    <th className="py-3 px-4 font-bold text-right">Attestation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {learnerProgress.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-[#6f7d81]">
+                        Aucun résultat enregistré pour le moment. Terminez un module pour débloquer votre certificat.
+                      </td>
+                    </tr>
+                  ) : (
+                    learnerProgress.map((rec, idx) => {
+                      const course = courses.find((c) => c.id === rec.course_id);
+                      return (
+                        <tr
+                          key={`${rec.course_id}-${idx}`}
+                          className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                        >
+                          <td className="py-3 px-4 font-bold text-[#243238]">
+                            {course?.title || `Formation #${rec.course_id}`}
+                          </td>
+                          <td className="py-3 px-4 text-[#5d6c71]">
+                            {course?.theme || '—'}
+                          </td>
+                          <td className="py-3 px-4 font-semibold">
+                            <span
+                              className={
+                                rec.completed ? 'text-[#16a34a]' : 'text-[#d97706]'
+                              }
+                            >
+                              {rec.completed ? 'Validée' : 'En cours'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#243238]">
+                            {rec.score != null ? `${rec.score}%` : '—'}
+                          </td>
+                          <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
+                            {rec.completed_at
+                              ? new Date(rec.completed_at).toLocaleDateString('fr-FR')
+                              : '—'}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            {rec.completed && course ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  downloadCourseCertificatePng({
+                                    learnerName: user.name,
+                                    courseTitle: course.title,
+                                    theme: course.theme,
+                                    score: rec.score ?? 100,
+                                    completedAt: rec.completed_at || undefined,
+                                  })
+                                }
+                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#00afa9] hover:text-white text-[#096475] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                              >
+                                <Award className="w-3.5 h-3.5" />
+                                <span>Certificat</span>
+                              </button>
+                            ) : (
+                              <span className="text-[#879296]">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -220,28 +519,36 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
       {/* CATALOGUE */}
       {activeTab === 'catalogue' && (
         <div className="flex flex-col lg:flex-row gap-6 items-start">
-          <aside className="w-full lg:w-60 shrink-0 bg-white border border-[#dce7e9] rounded-xl p-4 lg:sticky lg:top-24">
+          <aside className="w-full lg:w-64 shrink-0 bg-white border border-[#dce7e9] rounded-xl p-4 lg:sticky lg:top-24">
             <h3 className="text-sm font-bold text-[#096475] pb-3 mb-3 border-b border-[#edf3f4]">
               Thématiques
             </h3>
             <ul className="flex flex-wrap lg:flex-col gap-1.5">
               {THEMES.map((t) => {
                 const active = currentTheme === t;
+                const count = themeCounts[t] ?? 0;
                 return (
-                  <li key={t}>
+                  <li key={t} className="lg:w-full">
                     <button
                       type="button"
                       onClick={() => {
                         setCurrentTheme(t);
                         setSelectedCourseId(null);
                       }}
-                      className={`w-full text-left px-3 py-2.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                      className={`w-full text-left px-3 py-2.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center justify-between gap-3 whitespace-nowrap ${
                         active
                           ? 'bg-[#00afa9] text-white'
                           : 'text-[#46575c] hover:bg-[#edf7f6] hover:text-[#096475]'
                       }`}
                     >
-                      {t}
+                      <span>{t === 'Toutes' ? 'Toutes les thématiques' : t}</span>
+                      <span
+                        className={`font-mono-tabular text-[11px] ${
+                          active ? 'text-white/90' : 'text-[#748186]'
+                        }`}
+                      >
+                        {count}
+                      </span>
                     </button>
                   </li>
                 );
@@ -251,9 +558,20 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
 
           <div className="flex-1 min-w-0 w-full space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-4">
-              <h1 className="text-2xl font-black tracking-tight text-[#096475]">
-                {selectedCourse ? selectedCourse.title : currentTheme}
-              </h1>
+              <div>
+                <h1 className="text-2xl font-black tracking-tight text-[#096475]">
+                  {selectedCourse
+                    ? selectedCourse.title
+                    : currentTheme === 'Toutes'
+                    ? 'Catalogue complet'
+                    : currentTheme}
+                </h1>
+                {!selectedCourse && (
+                  <p className="text-xs text-[#66757a] mt-0.5 tabular-nums">
+                    {catalogueCourses.length} formation(s) disponible(s)
+                  </p>
+                )}
+              </div>
 
               {!selectedCourse && (
                 <div className="relative w-full sm:w-72">
@@ -286,6 +604,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 <div>
                   <p className="text-xs font-semibold text-[#6f7d81]">
                     {selectedCourse.theme} · Niveau {selectedCourse.niveau} · {selectedCourse.duree}
+                    {selectedCourse.html_content ? ' · Module interactif' : ''}
                   </p>
                   <h2 className="text-xl font-black text-[#096475] mt-1">
                     {selectedCourse.title}
@@ -306,7 +625,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                   </div>
                 )}
 
-                <div className="pt-3">
+                <div className="pt-3 flex flex-wrap items-center gap-3">
                   {(() => {
                     const mode = selectedCourse.visibility_mode || 'assigned_only';
                     const isAssigned = userEnrollments.includes(selectedCourse.id);
@@ -317,15 +636,15 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         (c) => c.id === selectedCourse.prerequisite_course_id
                       );
                       const prereqDone = prereq && prereq.progress === 100;
-                      if (prereqDone) {
+                      if (isAssigned || prereqDone) {
                         return (
                           <button
                             type="button"
                             onClick={() => onLaunchCourse(selectedCourse)}
-                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
+                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-4 h-4" />
-                            <span>Commencer</span>
+                            <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
                           </button>
                         );
                       }
@@ -349,10 +668,10 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onLaunchCourse(selectedCourse)}
-                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
+                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-4 h-4" />
-                            <span>Commencer</span>
+                            <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
                           </button>
                         );
                       }
@@ -376,7 +695,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                             setRequestReason('');
                             setRequestMsg('');
                           }}
-                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
+                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Send className="w-4 h-4" />
                           <span>Demander l&apos;inscription</span>
@@ -389,10 +708,10 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         <button
                           type="button"
                           onClick={() => onLaunchCourse(selectedCourse)}
-                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
+                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Play className="w-4 h-4" />
-                          <span>Commencer</span>
+                          <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
                         </button>
                       );
                     }
@@ -407,6 +726,24 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       </button>
                     );
                   })()}
+
+                  {selectedCourse.progress === 100 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadCourseCertificatePng({
+                          learnerName: user.name,
+                          courseTitle: selectedCourse.title,
+                          theme: selectedCourse.theme,
+                          score: selectedCourse.score ?? 100,
+                        })
+                      }
+                      className="h-10 px-4 rounded-lg border border-[#dce7e9] bg-[#edf7f6] hover:bg-[#dff2f0] text-[#096475] text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                    >
+                      <Award className="w-4 h-4" />
+                      <span>Télécharger mon certificat</span>
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
@@ -418,37 +755,50 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       key={lvl}
                       className="bg-white border border-[#dce7e9] rounded-xl p-3.5 space-y-3"
                     >
-                      <h4 className="text-xs font-black text-[#096475] bg-[#edf7f6] rounded-lg py-2 px-3 text-center">
-                        Niveau {lvl}
-                      </h4>
+                      <div className="flex items-center justify-between bg-[#edf7f6] rounded-lg py-2 px-3">
+                        <h4 className="text-xs font-black text-[#096475]">Niveau {lvl}</h4>
+                        <span className="text-[11px] font-mono-tabular font-bold text-[#096475]">
+                          {list.length}
+                        </span>
+                      </div>
                       {list.length === 0 ? (
                         <p className="text-xs text-[#879296] text-center py-4">
                           Aucun cours
                         </p>
                       ) : (
                         <div className="space-y-2.5">
-                          {list.map((c) => (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => setSelectedCourseId(c.id)}
-                              className="w-full text-left p-3 rounded-lg border border-[#e5eeee] bg-[#fbfdfd] hover:border-[#00afa9] transition-colors cursor-pointer space-y-1.5"
-                            >
-                              <p className="text-sm font-bold text-[#243238] leading-snug">
-                                {c.title}
-                              </p>
-                              <p className="text-xs text-[#6f7d81] tabular-nums">
-                                {c.duree}
-                                {c.progress === 100
-                                  ? ' · Terminé'
-                                  : c.visibility_mode === 'mandatory'
-                                  ? ' · Obligatoire'
-                                  : c.visibility_mode === 'unlock_by_progression'
-                                  ? ' · À débloquer'
-                                  : ' · Auto-inscription'}
-                              </p>
-                            </button>
-                          ))}
+                          {list.map((c) => {
+                            const isAssigned = userEnrollments.includes(c.id);
+                            return (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onClick={() => setSelectedCourseId(c.id)}
+                                className="w-full text-left p-3 rounded-lg border border-[#e5eeee] bg-[#fbfdfd] hover:border-[#00afa9] transition-colors cursor-pointer space-y-1.5"
+                              >
+                                {currentTheme === 'Toutes' && (
+                                  <p className="text-[11px] font-semibold text-[#096475]">
+                                    {c.theme}
+                                  </p>
+                                )}
+                                <p className="text-sm font-bold text-[#243238] leading-snug">
+                                  {c.title}
+                                </p>
+                                <p className="text-xs text-[#6f7d81] tabular-nums">
+                                  {c.duree}
+                                  {c.progress === 100
+                                    ? ' · Terminé'
+                                    : isAssigned
+                                    ? ' · Inscrit'
+                                    : c.visibility_mode === 'mandatory'
+                                    ? ' · Obligatoire'
+                                    : c.visibility_mode === 'unlock_by_progression'
+                                    ? ' · À débloquer'
+                                    : ' · Sur demande'}
+                                </p>
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -469,31 +819,56 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 Mes formations
               </h1>
               <p className="text-sm text-[#66757a] mt-0.5">
-                Modules qui vous ont été assignés ou validés.
+                Modules obligatoires et formations qui vous ont été affectées ou validées.
               </p>
             </div>
-            <div className="relative w-full sm:w-72">
-              <Search className="w-4 h-4 text-[#748186] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={formationsSearch}
-                onChange={(e) => setFormationsSearch(e.target.value)}
-                placeholder="Rechercher dans mes formations..."
-                className="w-full h-10 pl-9 pr-3 rounded-lg border border-[#dce7e9] bg-white text-sm focus:outline-none focus:border-[#00afa9]"
-              />
+            <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+              <div className="flex items-center gap-1 p-1 bg-white border border-[#dce7e9] rounded-lg">
+                {(
+                  [
+                    { id: 'all', label: 'Toutes' },
+                    { id: 'todo', label: 'À faire' },
+                    { id: 'done', label: 'Terminées' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setFormationsFilter(item.id)}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                      formationsFilter === item.id
+                        ? 'bg-[#00afa9] text-white'
+                        : 'text-[#5d6c71] hover:text-[#096475]'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              <div className="relative flex-1 sm:w-64">
+                <Search className="w-4 h-4 text-[#748186] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={formationsSearch}
+                  onChange={(e) => setFormationsSearch(e.target.value)}
+                  placeholder="Rechercher..."
+                  className="w-full h-10 pl-9 pr-3 rounded-lg border border-[#dce7e9] bg-white text-sm focus:outline-none focus:border-[#00afa9]"
+                />
+              </div>
             </div>
           </div>
 
-          {filteredAssigned.length === 0 ? (
+          {filteredMyCourses.length === 0 ? (
             <div className="bg-white border border-[#dce7e9] rounded-xl p-10 text-center text-sm text-[#6f7d81]">
-              Aucune formation assignée pour le moment. Consultez le catalogue pour demander une inscription.
+              Aucune formation trouvée pour ce filtre. Consultez le catalogue pour demander une inscription.
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-              {filteredAssigned.map((course) => {
+              {filteredMyCourses.map((course) => {
                 const pct = course.progress || 0;
                 const deadline = course.deadline ? new Date(course.deadline) : null;
                 const isLate = deadline && deadline < new Date() && pct < 100;
+                const isMandatory = course.visibility_mode === 'mandatory';
 
                 return (
                   <div
@@ -501,12 +876,17 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                     className="bg-white border border-[#dce7e9] rounded-xl overflow-hidden flex flex-col"
                   >
                     <div
-                      className="px-5 py-4 text-white font-bold text-sm"
+                      className="px-5 py-3.5 text-white font-bold text-xs flex items-center justify-between gap-2"
                       style={{
                         background: `linear-gradient(135deg, ${course.color || '#00afa9'}, #096475)`,
                       }}
                     >
-                      {course.theme} · Niveau {course.niveau}
+                      <span>
+                        {course.theme} · Niveau {course.niveau}
+                      </span>
+                      <span className="opacity-90">
+                        {isMandatory ? 'Obligatoire' : 'Affecté'}
+                      </span>
                     </div>
 
                     <div className="p-5 flex-1 flex flex-col gap-3">
@@ -531,23 +911,54 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       <div className="space-y-1.5 pt-1">
                         <div className="flex items-center justify-between text-xs text-[#5d6c71] tabular-nums">
                           <span>{course.duree}</span>
-                          <span className="font-bold text-[#096475]">{pct}% terminé</span>
+                          <span className="font-bold text-[#096475]">
+                            {pct}% terminé
+                            {course.score != null && pct === 100
+                              ? ` · Score ${course.score}%`
+                              : ''}
+                          </span>
                         </div>
                         <div className="h-2 bg-[#edf3f4] rounded-full overflow-hidden">
                           <div
-                            className="h-full bg-[#ffa900] rounded-full"
+                            className={`h-full rounded-full ${
+                              pct === 100 ? 'bg-[#00afa9]' : 'bg-[#ffa900]'
+                            }`}
                             style={{ width: `${pct}%` }}
                           />
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => onLaunchCourse(course)}
-                        className="mt-2 h-10 w-full rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold cursor-pointer transition-colors"
-                      >
-                        {pct > 0 ? 'Continuer' : 'Commencer'}
-                      </button>
+                      <div className="mt-2 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onLaunchCourse(course)}
+                          className="h-10 flex-1 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold cursor-pointer transition-colors whitespace-nowrap"
+                        >
+                          {pct === 100
+                            ? 'Revoir'
+                            : pct > 0
+                            ? 'Continuer'
+                            : 'Commencer'}
+                        </button>
+                        {pct === 100 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadCourseCertificatePng({
+                                learnerName: user.name,
+                                courseTitle: course.title,
+                                theme: course.theme,
+                                score: course.score ?? 100,
+                              })
+                            }
+                            title="Télécharger le certificat PNG"
+                            className="h-10 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#096475] hover:text-white text-[#096475] text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                          >
+                            <Award className="w-4 h-4" />
+                            <span>Certificat</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 );

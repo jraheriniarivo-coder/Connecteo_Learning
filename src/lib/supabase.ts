@@ -13,7 +13,11 @@ ALTER TABLE IF EXISTS public.courses DISABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.profiles DISABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.enrollments DISABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.progress DISABLE ROW LEVEL SECURITY;
-ALTER TABLE IF EXISTS public.enrollment_requests DISABLE ROW LEVEL SECURITY;`;
+ALTER TABLE IF EXISTS public.enrollment_requests DISABLE ROW LEVEL SECURITY;
+
+-- Autorise la création directe de profils collaborateurs depuis l'administration
+ALTER TABLE IF EXISTS public.profiles DROP CONSTRAINT IF EXISTS profiles_id_fkey;
+ALTER TABLE IF EXISTS public.profiles ALTER COLUMN id SET DEFAULT gen_random_uuid();`;
 
 function resolveSupabaseConfig(): {
   url: string;
@@ -67,6 +71,27 @@ export const SUPABASE_CONFIG_ERROR = resolved.configError;
 
 export const supabaseClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
+function createEphemeralAuthClient() {
+  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
+
+function generateUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 export function isSupabaseNetworkError(message?: string | null): boolean {
   if (!message) return false;
   const lower = message.toLowerCase();
@@ -98,6 +123,9 @@ export function formatSupabaseError(message?: string | null): string {
   }
   if (isSupabaseNetworkError(message)) {
     return `Impossible de joindre le serveur Supabase (${SUPABASE_URL}). Vérifiez dans votre tableau de bord Supabase que le projet est actif et mettez à jour VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY.`;
+  }
+  if (message.includes('profiles_id_fkey')) {
+    return 'Votre table Supabase `profiles` exige une liaison `auth.users` (contrainte `profiles_id_fkey`). Exécutez `ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS profiles_id_fkey; ALTER TABLE public.profiles ALTER COLUMN id SET DEFAULT gen_random_uuid();` dans Supabase → SQL Editor.';
   }
   return message;
 }
@@ -157,3 +185,217 @@ export async function saveCourseResilient(
 
   return { data: null, error: 'Impossible d’enregistrer le cours après plusieurs tentatives.' };
 }
+
+/**
+ * Crée ou met à jour un profil utilisateur de façon résiliente
+ * (génère un UUID si nécessaire, gère les colonnes optionnelles et le fallback Auth si `profiles_id_fkey` est actif).
+ */
+export async function saveUserProfileResilient(
+  payload: Record<string, unknown>,
+  editId?: string | null
+): Promise<{ data: { id: string; username: string; full_name?: string; role?: string } | null; error: string | null }> {
+  if (SUPABASE_CONFIG_ERROR) {
+    return { data: null, error: SUPABASE_CONFIG_ERROR };
+  }
+
+  const workingPayload: Record<string, unknown> = { ...payload };
+  if (!editId && !workingPayload.id) {
+    workingPayload.id = generateUuid();
+  }
+
+  let triedAuthProvision = false;
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const query = editId
+      ? supabaseClient
+          .from('profiles')
+          .update(workingPayload)
+          .eq('id', editId)
+          .select('id, username, full_name, role')
+          .maybeSingle()
+      : supabaseClient
+          .from('profiles')
+          .upsert(workingPayload, { onConflict: 'username' })
+          .select('id, username, full_name, role')
+          .maybeSingle();
+
+    const { data, error } = await query;
+    if (!error) {
+      return {
+        data: (data as { id: string; username: string; full_name?: string; role?: string } | null) ?? null,
+        error: null,
+      };
+    }
+
+    if (isSupabaseNetworkError(error.message) || isSupabasePermissionError(error.message)) {
+      return { data: null, error: formatSupabaseError(error.message) };
+    }
+
+    const msg = error.message || '';
+
+    // Si une contrainte FK `profiles_id_fkey` exige un utilisateur dans auth.users
+    if (!editId && !triedAuthProvision && msg.includes('profiles_id_fkey')) {
+      triedAuthProvision = true;
+      const usernameStr = String(workingPayload.username || '').trim();
+      const email = usernameStr.includes('@')
+        ? usernameStr
+        : `${usernameStr.replace(/[^a-zA-Z0-9._-]/g, '.') || 'user'}@connecteo.fr`;
+      const tempPassword = String(payload.password || 'Connecteo2026!');
+
+      const authClient = createEphemeralAuthClient();
+      const { data: signUpData, error: signUpErr } = await authClient.auth.signUp({
+        email,
+        password: tempPassword,
+        options: {
+          data: {
+            full_name: String(workingPayload.full_name || usernameStr),
+            role: String(workingPayload.role || 'apprenant'),
+          },
+        },
+      });
+
+      if (!signUpErr && signUpData.user?.id) {
+        workingPayload.id = signUpData.user.id;
+        // On upsert sur `id` au cas où un trigger Supabase aurait déjà créé la ligne squelette
+        const cleanRetry = { ...workingPayload };
+        const { data: upData, error: upErr } = await supabaseClient
+          .from('profiles')
+          .upsert(cleanRetry, { onConflict: 'id' })
+          .select('id, username, full_name, role')
+          .maybeSingle();
+
+        if (!upErr) {
+          return {
+            data: (upData as { id: string; username: string; full_name?: string; role?: string } | null) ?? null,
+            error: null,
+          };
+        }
+        // Si une colonne manque (ex: password), on laisse la boucle suivante la retirer
+        const retryMsg = upErr.message || '';
+        const matchP = retryMsg.match(/Could not find the '([^']+)' column/i);
+        const matchPg = retryMsg.match(/column "([^"]+)" of relation/i);
+        const missing = matchP?.[1] || matchPg?.[1];
+        if (missing && missing in workingPayload) {
+          delete workingPayload[missing];
+          continue;
+        }
+        return { data: null, error: formatSupabaseError(retryMsg) };
+      }
+
+      return { data: null, error: formatSupabaseError(msg) };
+    }
+
+    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
+    const matchPg = msg.match(/column "([^"]+)" of relation/i);
+    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    if (missingCol && missingCol in workingPayload) {
+      delete workingPayload[missingCol];
+      continue;
+    }
+
+    return { data: null, error: formatSupabaseError(msg) };
+  }
+
+  return { data: null, error: 'Impossible d’enregistrer le profil utilisateur.' };
+}
+
+/**
+ * Garantit qu'un utilisateur connecté dispose bien d'une fiche dans `profiles`
+ * (évite l'erreur "Profil introuvable" lors des inscriptions ou validations de cours).
+ */
+export async function ensureUserProfile(user: {
+  username: string;
+  name: string;
+  role: string;
+}): Promise<{ profile: { id: string; username: string; full_name?: string; role?: string } | null; error: string | null }> {
+  if (SUPABASE_CONFIG_ERROR) {
+    return { profile: null, error: SUPABASE_CONFIG_ERROR };
+  }
+
+  const candidates = [user.username];
+  if (user.username === 'admin') candidates.push('admin.test');
+  if (user.username === 'test1') candidates.push('test');
+
+  for (const candidate of candidates) {
+    const { data: existing, error: fetchErr } = await supabaseClient
+      .from('profiles')
+      .select('id, username, full_name, role')
+      .eq('username', candidate)
+      .maybeSingle();
+
+    if (existing) {
+      return {
+        profile: existing as { id: string; username: string; full_name?: string; role?: string },
+        error: null,
+      };
+    }
+
+    if (fetchErr && (isSupabaseNetworkError(fetchErr.message) || isSupabasePermissionError(fetchErr.message))) {
+      return { profile: null, error: formatSupabaseError(fetchErr.message) };
+    }
+  }
+
+  const { data: created, error: createErr } = await saveUserProfileResilient({
+    username: user.username,
+    full_name: user.name || user.username,
+    role: user.role === 'admin' ? 'admin' : 'apprenant',
+  });
+
+  if (createErr) {
+    return { profile: null, error: createErr };
+  }
+
+  return { profile: created, error: null };
+}
+
+/**
+ * Enregistre ou met à jour la progression d'un cours sans dépendre
+ * d'une contrainte UNIQUE(user_id, course_id) sur la table `progress`.
+ */
+export async function saveCourseProgressResilient(
+  userId: string,
+  courseId: number,
+  score: number
+): Promise<{ error: string | null }> {
+  if (SUPABASE_CONFIG_ERROR) {
+    return { error: SUPABASE_CONFIG_ERROR };
+  }
+
+  const completedAt = new Date().toISOString();
+
+  const { data: existing, error: fetchErr } = await supabaseClient
+    .from('progress')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('course_id', courseId)
+    .maybeSingle();
+
+  if (fetchErr) {
+    return { error: formatSupabaseError(fetchErr.message) };
+  }
+
+  if (existing && (existing as { id?: number | string }).id != null) {
+    const { error: updErr } = await supabaseClient
+      .from('progress')
+      .update({
+        completed: true,
+        score,
+        completed_at: completedAt,
+      })
+      .eq('id', (existing as { id: number | string }).id);
+
+    return { error: updErr ? formatSupabaseError(updErr.message) : null };
+  }
+
+  const { error: insErr } = await supabaseClient.from('progress').insert({
+    user_id: userId,
+    course_id: courseId,
+    completed: true,
+    score,
+    completed_at: completedAt,
+  });
+
+  return { error: insErr ? formatSupabaseError(insErr.message) : null };
+}
+
+

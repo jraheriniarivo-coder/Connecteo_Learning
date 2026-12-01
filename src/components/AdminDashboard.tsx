@@ -8,8 +8,8 @@ import {
   Pencil,
   Users,
   Eye,
-  Copy,
-  Check,
+  UserPlus,
+  FileDown,
 } from 'lucide-react';
 import type {
   Course,
@@ -17,9 +17,9 @@ import type {
   Profile,
   ProgressRecord,
 } from '../types';
-import { STATIC_FILES_EXPORT } from '../lib/staticSiteExport';
+import { UserModal } from './UserModal';
 
-export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats' | 'code';
+export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats';
 
 interface AdminDashboardProps {
   activeTab: AdminTab;
@@ -36,6 +36,7 @@ interface AdminDashboardProps {
   onImportUsersCsv: (rows: Array<Record<string, string>>) => Promise<{ count: number; error?: string }>;
   onDeleteProfile: (id: string) => Promise<void>;
   onDeleteAllProfiles: () => Promise<void>;
+  onRefreshData: () => Promise<void>;
 }
 
 const THEMES = ['Management', 'Communication', 'Commerciale', 'Relation client', 'Soft skills'];
@@ -63,6 +64,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onImportUsersCsv,
   onDeleteProfile,
   onDeleteAllProfiles,
+  onRefreshData,
 }) => {
   // Course filters
   const [filterTheme, setFilterTheme] = useState('');
@@ -73,20 +75,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterSession, setFilterSession] = useState('');
   const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<number | null>(null);
 
-  // User filters & CSV import
+  // User filters, modal & CSV import
   const [profileSearch, setProfileSearch] = useState('');
   const [profileBu, setProfileBu] = useState('');
   const [profileRole, setProfileRole] = useState('');
   const [importStatus, setImportStatus] = useState<{ type: 'loading' | 'success' | 'error'; text: string } | null>(null);
   const [confirmDeleteAllUsers, setConfirmDeleteAllUsers] = useState(false);
+  const [userModalOpen, setUserModalOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<Profile | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
 
   // Results filter
   const [filterResultCourseId, setFilterResultCourseId] = useState('');
-
-  // Code maintenance tab
-  const [selectedExportIdx, setSelectedExportIdx] = useState(0);
-  const [copiedFilename, setCopiedFilename] = useState<string | null>(null);
+  const [filterResultStatus, setFilterResultStatus] = useState('');
+  const [filterResultBu, setFilterResultBu] = useState('');
 
   // Derived Global KPIs
   const totalTargeted = useMemo(
@@ -190,9 +192,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Filtered Results
   const filteredResults = useMemo(() => {
-    if (!filterResultCourseId) return progressList;
-    return progressList.filter((r) => String(r.course_id) === String(filterResultCourseId));
-  }, [progressList, filterResultCourseId]);
+    return progressList.filter((r) => {
+      if (filterResultCourseId && String(r.course_id) !== String(filterResultCourseId)) {
+        return false;
+      }
+      if (filterResultStatus === 'completed' && !r.completed) return false;
+      if (filterResultStatus === 'inprogress' && r.completed) return false;
+      if (filterResultBu) {
+        const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
+        if ((prof?.bu || '') !== filterResultBu) return false;
+      }
+      return true;
+    });
+  }, [progressList, profiles, filterResultCourseId, filterResultStatus, filterResultBu]);
+
+  const avgResultScore = useMemo(() => {
+    const scored = filteredResults.filter((r) => typeof r.score === 'number');
+    if (scored.length === 0) return null;
+    const sum = scored.reduce((acc, r) => acc + Number(r.score || 0), 0);
+    return Math.round(sum / scored.length);
+  }, [filteredResults]);
+
+  const handleDownloadUsersTemplateCsv = () => {
+    const rows = [
+      ['full_name', 'username', 'matricule', 'bu', 'fonction', 'role', 'password'],
+      ['Marie Dupont', 'm.dupont', 'EMP-1042', 'Commercial', 'Conseiller', 'apprenant', 'Connecteo2026'],
+    ];
+    const csvContent = rows.map((r) => r.join(';')).join('\n');
+    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'modele_utilisateurs_connecteo.csv';
+    link.click();
+    URL.revokeObjectURL(url);
+  };
 
   const handleCsvChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -274,26 +308,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     link.href = url;
     link.download = `rapport_formations_${now.toISOString().slice(0, 10)}.csv`;
     link.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleCopyCode = async (filename: string, content: string) => {
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopiedFilename(filename);
-      setTimeout(() => setCopiedFilename(null), 2000);
-    } catch {
-      // Fallback ignored
-    }
-  };
-
-  const handleDownloadCode = (filename: string, content: string) => {
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename.replace(/\s*\(.*\)$/, '');
-    a.click();
     URL.revokeObjectURL(url);
   };
 
@@ -774,7 +788,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 Gestion des utilisateurs
               </h1>
               <p className="text-sm text-[#66757a] mt-0.5">
-                Importez vos collaborateurs au format CSV et gérez les profils.
+                Créez vos collaborateurs individuellement ou importez un fichier CSV.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -787,8 +801,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               />
               <button
                 type="button"
+                onClick={() => {
+                  setEditingUser(null);
+                  setUserModalOpen(true);
+                }}
+                className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>Ajouter un utilisateur</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadUsersTemplateCsv}
+                className="h-10 px-3.5 rounded-lg border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#096475] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <FileDown className="w-4 h-4" />
+                <span>Modèle CSV</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => csvInputRef.current?.click()}
-                className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-2 cursor-pointer"
+                className="h-10 px-3.5 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#dff2f0] text-[#096475] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
               >
                 <Upload className="w-4 h-4" />
                 <span>Importer CSV</span>
@@ -800,7 +833,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     await onDeleteAllProfiles();
                     setConfirmDeleteAllUsers(false);
                   }}
-                  className="h-10 px-4 rounded-lg bg-[#c0392b] text-white text-xs font-bold cursor-pointer"
+                  className="h-10 px-4 rounded-lg bg-[#c0392b] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
                 >
                   Confirmer la suppression totale
                 </button>
@@ -808,7 +841,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmDeleteAllUsers(true)}
-                  className="h-10 px-4 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-xs font-bold cursor-pointer transition-colors"
+                  className="h-10 px-4 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
                 >
                   Tout supprimer
                 </button>
@@ -873,7 +906,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 setProfileBu('');
                 setProfileRole('');
               }}
-              className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] text-xs font-bold text-[#096475] cursor-pointer"
+              className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] text-xs font-bold text-[#096475] cursor-pointer whitespace-nowrap"
             >
               Réinitialiser
             </button>
@@ -894,7 +927,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <th className="py-3 px-4 font-bold">BU</th>
                     <th className="py-3 px-4 font-bold">Fonction</th>
                     <th className="py-3 px-4 font-bold">Rôle</th>
-                    <th className="py-3 px-4 font-bold text-right">Action</th>
+                    <th className="py-3 px-4 font-bold text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -911,7 +944,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
                       >
                         <td className="py-3 px-4 font-bold text-[#243238]">
-                          {p.full_name || '—'}
+                          {p.full_name || p.username || '—'}
                         </td>
                         <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
                           {p.username || '—'}
@@ -921,16 +954,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </td>
                         <td className="py-3 px-4 text-[#5d6c71]">{p.bu || '—'}</td>
                         <td className="py-3 px-4 text-[#5d6c71]">{p.fonction || '—'}</td>
-                        <td className="py-3 px-4 text-[#5d6c71]">{p.role || 'apprenant'}</td>
+                        <td className="py-3 px-4 capitalize text-[#5d6c71]">{p.role || 'apprenant'}</td>
                         <td className="py-3 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => onDeleteProfile(p.id)}
-                            title="Supprimer"
-                            className="h-8 w-8 rounded-md border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] inline-flex items-center justify-center cursor-pointer transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingUser(p);
+                                setUserModalOpen(true);
+                              }}
+                              title="Modifier"
+                              className="h-8 px-2.5 rounded-md border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#096475] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Modifier</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteProfile(p.id)}
+                              title="Supprimer"
+                              className="h-8 w-8 rounded-md border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] inline-flex items-center justify-center cursor-pointer transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -957,7 +1004,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="button"
               onClick={handleExportResultsCsv}
-              className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-2 cursor-pointer"
+              className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
               <span>Exporter en CSV</span>
@@ -965,11 +1012,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           <div className="bg-white border border-[#dce7e9] rounded-xl p-4 flex flex-wrap items-center gap-3">
-            <label className="text-xs font-bold text-[#243238]">Filtrer par cours :</label>
             <select
               value={filterResultCourseId}
               onChange={(e) => setFilterResultCourseId(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white min-w-[240px]"
+              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white min-w-[220px]"
             >
               <option value="">Tous les cours</option>
               {courses.map((c) => (
@@ -978,9 +1024,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </option>
               ))}
             </select>
+
+            <select
+              value={filterResultStatus}
+              onChange={(e) => setFilterResultStatus(e.target.value)}
+              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+            >
+              <option value="">Tous les statuts</option>
+              <option value="completed">Terminé</option>
+              <option value="inprogress">En cours</option>
+            </select>
+
+            <select
+              value={filterResultBu}
+              onChange={(e) => setFilterResultBu(e.target.value)}
+              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+            >
+              <option value="">Toutes les BU</option>
+              {uniqueBus.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+
+            {(filterResultCourseId || filterResultStatus || filterResultBu) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterResultCourseId('');
+                  setFilterResultStatus('');
+                  setFilterResultBu('');
+                }}
+                className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] text-xs font-bold text-[#096475] cursor-pointer whitespace-nowrap"
+              >
+                Réinitialiser
+              </button>
+            )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
               <p className="text-xs font-semibold text-[#6f7d81]">Total lignes</p>
               <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
@@ -991,6 +1074,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <p className="text-xs font-semibold text-[#6f7d81]">Cours terminés</p>
               <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
                 {filteredResults.filter((r) => r.completed).length}
+              </p>
+            </div>
+            <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
+              <p className="text-xs font-semibold text-[#6f7d81]">Score moyen</p>
+              <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
+                {avgResultScore != null ? `${avgResultScore}%` : '—'}
               </p>
             </div>
             <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
@@ -1017,7 +1106,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {filteredResults.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="py-10 text-center text-[#6f7d81]">
-                        Aucun résultat enregistré.
+                        Aucun résultat enregistré pour ces filtres.
                       </td>
                     </tr>
                   ) : (
@@ -1031,8 +1120,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           key={`${r.user_id}-${r.course_id}-${idx}`}
                           className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
                         >
-                          <td className="py-3 px-4 font-semibold text-[#243238]">
-                            {prof?.full_name || prof?.username || r.user_id}
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-[#243238]">
+                              {prof?.full_name || prof?.username || r.user_id}
+                            </div>
+                            {(prof?.bu || prof?.matricule) && (
+                              <div className="text-[11px] text-[#6f7d81]">
+                                {[prof?.bu, prof?.matricule].filter(Boolean).join(' · ')}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-[#5d6c71]">
                             {course?.title || `Cours #${r.course_id}`}
@@ -1046,7 +1142,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               {r.completed ? 'Terminé' : 'En cours'}
                             </span>
                           </td>
-                          <td className="py-3 px-4 text-right font-mono-tabular">
+                          <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#243238]">
                             {r.score != null ? `${r.score}%` : '—'}
                           </td>
                           <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
@@ -1065,92 +1161,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* MAINTENANCE CODE SOURCE (COPIER-COLLER) */}
-      {activeTab === 'code' && (
-        <div className="space-y-5">
-          <div>
-            <h1 className="text-2xl font-black tracking-tight text-[#096475]">
-              Code source corrigé (Copier-Coller)
-            </h1>
-            <p className="text-sm text-[#66757a] mt-1">
-              Versions corrigées de vos fichiers statiques pour la maintenance directe de votre hébergement.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {STATIC_FILES_EXPORT.map((entry, idx) => (
-              <button
-                key={entry.filename}
-                type="button"
-                onClick={() => setSelectedExportIdx(idx)}
-                className={`h-9 px-3.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                  selectedExportIdx === idx
-                    ? 'bg-[#096475] text-white border-[#096475]'
-                    : 'bg-white text-[#46575c] border-[#dce7e9] hover:bg-[#f4f9f9]'
-                }`}
-              >
-                {entry.label}
-              </button>
-            ))}
-          </div>
-
-          {STATIC_FILES_EXPORT[selectedExportIdx] && (
-            <div className="bg-white border border-[#dce7e9] rounded-xl overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-[#e5eeee] bg-[#f8fbfb] flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-bold text-[#096475]">
-                    {STATIC_FILES_EXPORT[selectedExportIdx].filename}
-                  </h2>
-                  <p className="text-xs text-[#6f7d81]">
-                    {STATIC_FILES_EXPORT[selectedExportIdx].description}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopyCode(
-                        STATIC_FILES_EXPORT[selectedExportIdx].filename,
-                        STATIC_FILES_EXPORT[selectedExportIdx].content
-                      )
-                    }
-                    className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {copiedFilename === STATIC_FILES_EXPORT[selectedExportIdx].filename ? (
-                      <>
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Copié</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copier le code</span>
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleDownloadCode(
-                        STATIC_FILES_EXPORT[selectedExportIdx].filename,
-                        STATIC_FILES_EXPORT[selectedExportIdx].content
-                      )
-                    }
-                    className="h-9 px-3.5 rounded-lg border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-xs font-bold text-[#096475] flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Télécharger</span>
-                  </button>
-                </div>
-              </div>
-
-              <pre className="p-5 overflow-x-auto max-h-[540px] text-xs font-mono-tabular leading-relaxed bg-[#142327] text-[#e7f2f3]">
-                <code>{STATIC_FILES_EXPORT[selectedExportIdx].content}</code>
-              </pre>
-            </div>
-          )}
-        </div>
-      )}
+      <UserModal
+        open={userModalOpen}
+        editingUser={editingUser}
+        onClose={() => {
+          setUserModalOpen(false);
+          setEditingUser(null);
+        }}
+        onSaved={onRefreshData}
+      />
     </div>
   );
 };

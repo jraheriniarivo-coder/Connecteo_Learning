@@ -13,9 +13,11 @@ import type {
   UserSession,
 } from './types';
 import {
+  ensureUserProfile,
   formatSupabaseError,
   isSupabaseNetworkError,
   isSupabasePermissionError,
+  saveUserProfileResilient,
   SUPABASE_CONFIG_ERROR,
   SUPABASE_PERMISSIONS_SQL,
   supabaseClient,
@@ -72,6 +74,7 @@ export default function App() {
   const [progressList, setProgressList] = useState<ProgressRecord[]>([]);
   const [userEnrollments, setUserEnrollments] = useState<number[]>([]);
   const [userPendingRequests, setUserPendingRequests] = useState<number[]>([]);
+  const [learnerProgress, setLearnerProgress] = useState<ProgressRecord[]>([]);
   const [pendingRequests, setPendingRequests] = useState<EnrollmentRequest[]>([]);
 
   const [loadingData, setLoadingData] = useState(false);
@@ -157,11 +160,25 @@ export default function App() {
         }
       });
       setGroups(Object.values(groupsMap));
+      // User specific enrollments & progress (auto-provisionne la fiche profil si absente)
+      let currentProfile = loadedProfiles.find(
+        (p) =>
+          p.username === activeUser.username ||
+          (activeUser.username === 'admin' && p.username === 'admin.test') ||
+          (activeUser.username === 'test1' && p.username === 'test')
+      );
+      if (!currentProfile && !firstError) {
+        const { profile: ensured } = await ensureUserProfile(activeUser);
+        if (ensured) {
+          currentProfile = ensured as Profile;
+          if (!loadedProfiles.some((p) => p.id === currentProfile?.id)) {
+            loadedProfiles.push(currentProfile);
+          }
+        }
+      }
       setProfiles(loadedProfiles);
       setProgressList(loadedProgress);
 
-      // User specific enrollments & progress
-      const currentProfile = loadedProfiles.find((p) => p.username === activeUser.username);
       if (currentProfile) {
         const [myEnrollRes, myReqRes] = await Promise.all([
           supabaseClient
@@ -187,6 +204,7 @@ export default function App() {
         );
 
         const myProgress = loadedProgress.filter((p) => p.user_id === currentProfile.id);
+        setLearnerProgress(myProgress);
         loadedCourses.forEach((c) => {
           const match = myProgress.find((p) => p.course_id === c.id);
           if (match) {
@@ -197,6 +215,7 @@ export default function App() {
       } else {
         setUserEnrollments([]);
         setUserPendingRequests([]);
+        setLearnerProgress([]);
       }
 
       setCourses(loadedCourses);
@@ -286,12 +305,16 @@ export default function App() {
   const handleImportUsersCsv = async (
     rows: Array<Record<string, string>>
   ): Promise<{ count: number; error?: string }> => {
-    const { error } = await supabaseClient
-      .from('profiles')
-      .upsert(rows, { onConflict: 'username' });
-    if (error) return { count: 0, error: error.message };
+    let importedCount = 0;
+    for (const row of rows) {
+      const { error } = await saveUserProfileResilient(row);
+      if (error) {
+        return { count: importedCount, error };
+      }
+      importedCount++;
+    }
     await loadAllData(user);
-    return { count: rows.length };
+    return { count: importedCount };
   };
 
   const handleDeleteProfile = async (id: string) => {
@@ -316,14 +339,12 @@ export default function App() {
     reason: string
   ): Promise<{ error?: string }> => {
     if (!user) return { error: 'Non connecté.' };
-    const { data: profileData } = await supabaseClient
-      .from('profiles')
-      .select('id')
-      .eq('username', user.username)
-      .maybeSingle();
+    const { profile: profileData, error: profileErr } = await ensureUserProfile(user);
 
     if (!profileData) {
-      return { error: 'Profil introuvable dans la base Supabase.' };
+      return {
+        error: profileErr || 'Profil introuvable dans la base Supabase.',
+      };
     }
 
     const { error } = await supabaseClient.from('enrollment_requests').insert({
@@ -333,7 +354,7 @@ export default function App() {
       status: 'pending',
     });
 
-    if (error) return { error: error.message };
+    if (error) return { error: formatSupabaseError(error.message) };
     await loadAllData(user);
     return {};
   };
@@ -455,6 +476,7 @@ export default function App() {
             onImportUsersCsv={handleImportUsersCsv}
             onDeleteProfile={handleDeleteProfile}
             onDeleteAllProfiles={handleDeleteAllProfiles}
+            onRefreshData={() => loadAllData(user)}
           />
         ) : (
           <LearnerView
@@ -463,6 +485,7 @@ export default function App() {
             courses={courses}
             userEnrollments={userEnrollments}
             userPendingRequests={userPendingRequests}
+            learnerProgress={learnerProgress}
             onLaunchCourse={(course) =>
               setPlayingCourse({ course, previewOnly: false })
             }
@@ -478,6 +501,7 @@ export default function App() {
       <CourseModal
         open={courseModalOpen}
         editingCourse={editingCourse}
+        existingCourses={courses}
         createdByName={user.name}
         onClose={() => {
           setCourseModalOpen(false);

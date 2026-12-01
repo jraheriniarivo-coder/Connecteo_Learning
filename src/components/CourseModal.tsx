@@ -18,6 +18,7 @@ import { saveCourseResilient } from '../lib/supabase';
 interface CourseModalProps {
   open: boolean;
   editingCourse: Course | null;
+  existingCourses?: Course[];
   createdByName: string;
   onClose: () => void;
   onSaved: (savedCourse: Course | null, action: 'save' | 'save_quit' | 'publish' | 'publish_assign') => Promise<void>;
@@ -41,6 +42,7 @@ const VISIBILITY_LABELS: Record<VisibilityMode, string> = {
 export const CourseModal: React.FC<CourseModalProps> = ({
   open,
   editingCourse,
+  existingCourses = [],
   createdByName,
   onClose,
   onSaved,
@@ -58,8 +60,12 @@ export const CourseModal: React.FC<CourseModalProps> = ({
   const [autoInscription, setAutoInscription] = useState(true);
   const [color, setColor] = useState('#00afa9');
   const [syllabusText, setSyllabusText] = useState('');
-  const [visibilityMode, setVisibilityMode] = useState<VisibilityMode>('assigned_only');
+  const [visibilityMode, setVisibilityMode] = useState<VisibilityMode>(
+    'auto_enrollment_with_validation'
+  );
   const [availabilityDate, setAvailabilityDate] = useState('');
+  const [deadline, setDeadline] = useState('');
+  const [prerequisiteCourseId, setPrerequisiteCourseId] = useState<string>('');
 
   // Manual modules
   const [modules, setModules] = useState<CourseModule[]>([]);
@@ -99,7 +105,15 @@ export const CourseModal: React.FC<CourseModalProps> = ({
         Array.isArray(editingCourse.syllabus) ? editingCourse.syllabus.join('\n') : ''
       );
       setVisibilityMode(editingCourse.visibility_mode || 'assigned_only');
-      setAvailabilityDate(editingCourse.availability_date || '');
+      setAvailabilityDate(
+        editingCourse.availability_date ? editingCourse.availability_date.slice(0, 10) : ''
+      );
+      setDeadline(editingCourse.deadline ? editingCourse.deadline.slice(0, 10) : '');
+      setPrerequisiteCourseId(
+        editingCourse.prerequisite_course_id
+          ? String(editingCourse.prerequisite_course_id)
+          : ''
+      );
       setModules(
         editingCourse.modules ? JSON.parse(JSON.stringify(editingCourse.modules)) : []
       );
@@ -124,8 +138,10 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       setAutoInscription(true);
       setColor('#00afa9');
       setSyllabusText('');
-      setVisibilityMode('assigned_only');
+      setVisibilityMode('auto_enrollment_with_validation');
       setAvailabilityDate('');
+      setDeadline('');
+      setPrerequisiteCourseId('');
       setModules([]);
       setHtmlContent(null);
       setHtmlFileName('');
@@ -265,6 +281,11 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       status,
       visibility_mode: visibilityMode,
       availability_date: availabilityDate || null,
+      deadline: visibilityMode === 'mandatory' && deadline ? deadline : null,
+      prerequisite_course_id:
+        visibilityMode === 'unlock_by_progression' && prerequisiteCourseId
+          ? Number(prerequisiteCourseId)
+          : null,
     };
 
     if (mode === 'html' && htmlContent) {
@@ -589,6 +610,42 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                   />
                 </div>
               </div>
+
+              {visibilityMode === 'unlock_by_progression' && (
+                <div>
+                  <label className="block text-xs font-bold text-[#243238] mb-1">
+                    Cours préalable à valider pour débloquer
+                  </label>
+                  <select
+                    value={prerequisiteCourseId}
+                    onChange={(e) => setPrerequisiteCourseId(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm bg-white focus:outline-none focus:border-[#00afa9]"
+                  >
+                    <option value="">Sélectionner un cours préalable...</option>
+                    {existingCourses
+                      .filter((c) => c.id !== editId)
+                      .map((c) => (
+                        <option key={c.id} value={String(c.id)}>
+                          {c.title} ({c.theme} · Niveau {c.niveau})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+
+              {visibilityMode === 'mandatory' && (
+                <div>
+                  <label className="block text-xs font-bold text-[#243238] mb-1">
+                    Date limite de complétion (optionnel)
+                  </label>
+                  <input
+                    type="date"
+                    value={deadline}
+                    onChange={(e) => setDeadline(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm bg-white focus:outline-none focus:border-[#00afa9]"
+                  />
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
                 <label className="inline-flex items-center gap-2 text-sm font-semibold text-[#243238] cursor-pointer">

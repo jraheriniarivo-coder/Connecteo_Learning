@@ -1,32 +1,156 @@
 import React, { useState } from 'react';
 import type { UserSession } from '../types';
+import { supabaseClient } from '../lib/supabase';
 
 interface LoginViewProps {
   onLogin: (user: UserSession) => void;
 }
 
-const DEMO_USERS: Array<UserSession & { password: string }> = [
+interface ProfileAuthRecord {
+  username: string;
+  full_name?: string;
+  role?: string;
+  matricule?: string | null;
+  password?: string | null;
+}
+
+const FALLBACK_ACCOUNTS: Array<UserSession & { password: string }> = [
   { username: 'admin', password: 'admin', name: 'Dylan', role: 'admin' },
+  { username: 'admin.test', password: 'admin', name: 'Admin Connecteo', role: 'admin' },
   { username: 'test1', password: 'pass1', name: 'Test 1', role: 'apprenant' },
+  { username: 'test', password: 'pass1', name: 'Test 1', role: 'apprenant' },
   { username: 'test2', password: 'pass2', name: 'Test 2', role: 'apprenant' },
 ];
 
 export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const u = username.trim();
     const p = password.trim();
-    const found = DEMO_USERS.find((item) => item.username === u && item.password === p);
-    if (!found) {
-      setError('Identifiant ou mot de passe incorrect.');
+    if (!u || !p) {
+      setError('Veuillez saisir votre identifiant et votre mot de passe.');
       return;
     }
+
+    setSubmitting(true);
     setError('');
-    onLogin({ username: found.username, name: found.name, role: found.role });
+
+    try {
+      // 1. Authentification via Supabase Auth si l'identifiant est un e-mail
+      if (u.includes('@')) {
+        const { data: authData, error: authError } =
+          await supabaseClient.auth.signInWithPassword({
+            email: u,
+            password: p,
+          });
+        if (!authError && authData.user) {
+          const metaRole =
+            authData.user.user_metadata?.role === 'admin' ? 'admin' : 'apprenant';
+          const metaName =
+            String(
+              authData.user.user_metadata?.full_name ||
+                authData.user.email?.split('@')[0] ||
+                u
+            );
+          onLogin({ username: u, name: metaName, role: metaRole });
+          return;
+        }
+      }
+
+      // 2. Vérification dans la table Supabase `profiles` (avec ou sans colonne `password`)
+      let profileRecord: ProfileAuthRecord | null = null;
+
+      const withPwd = await supabaseClient
+        .from('profiles')
+        .select('username, full_name, role, matricule, password')
+        .eq('username', u)
+        .maybeSingle();
+
+      if (!withPwd.error && withPwd.data) {
+        profileRecord = withPwd.data as ProfileAuthRecord;
+      } else if (
+        withPwd.error &&
+        (withPwd.error.message.includes('password') || withPwd.error.code === '42703')
+      ) {
+        const withoutPwd = await supabaseClient
+          .from('profiles')
+          .select('username, full_name, role, matricule')
+          .eq('username', u)
+          .maybeSingle();
+        if (!withoutPwd.error && withoutPwd.data) {
+          profileRecord = withoutPwd.data as ProfileAuthRecord;
+        }
+      }
+
+      if (profileRecord) {
+        if (typeof profileRecord.password === 'string' && profileRecord.password.length > 0) {
+          if (profileRecord.password === p) {
+            onLogin({
+              username: profileRecord.username,
+              name: profileRecord.full_name || profileRecord.username,
+              role: profileRecord.role?.toLowerCase() === 'admin' ? 'admin' : 'apprenant',
+            });
+            return;
+          }
+          setError('Identifiant ou mot de passe incorrect.');
+          return;
+        }
+
+        // Vérifie les mots de passe configurés localement lors de la création de profil
+        try {
+          const rawCreds = localStorage.getItem('connecteo_local_creds');
+          const creds = rawCreds ? (JSON.parse(rawCreds) as Record<string, string>) : {};
+          if (creds[u] && creds[u] === p) {
+            onLogin({
+              username: profileRecord.username,
+              name: profileRecord.full_name || profileRecord.username,
+              role: profileRecord.role?.toLowerCase() === 'admin' ? 'admin' : 'apprenant',
+            });
+            return;
+          }
+        } catch {
+          // ignore
+        }
+
+        // Pour les apprenants créés sans colonne `password`, le matricule fait office de mot de passe initial
+        if (
+          profileRecord.role?.toLowerCase() !== 'admin' &&
+          profileRecord.matricule &&
+          profileRecord.matricule === p
+        ) {
+          onLogin({
+            username: profileRecord.username,
+            name: profileRecord.full_name || profileRecord.username,
+            role: profileRecord.role?.toLowerCase() === 'formateur' ? 'formateur' : 'apprenant',
+          });
+          return;
+        }
+      }
+
+      // 3. Comptes applicatifs intégrés
+      const localFound = FALLBACK_ACCOUNTS.find(
+        (item) => item.username === u && item.password === p
+      );
+      if (localFound) {
+        onLogin({
+          username: localFound.username,
+          name: profileRecord?.full_name || localFound.name,
+          role: localFound.role,
+        });
+        return;
+      }
+
+      setError('Identifiant ou mot de passe incorrect.');
+    } catch {
+      setError('Erreur lors de la vérification des identifiants.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -47,13 +171,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-5">
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-5">
           <div>
             <label
               htmlFor="login-username"
               className="block text-sm font-bold text-[#243238] mb-1.5"
             >
-              Nom d&apos;utilisateur
+              Identifiant ou e-mail
             </label>
             <input
               id="login-username"
@@ -94,31 +218,12 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
 
           <button
             type="submit"
-            className="w-full h-11 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white font-bold text-sm transition-colors cursor-pointer"
+            disabled={submitting}
+            className="w-full h-11 rounded-lg bg-[#00afa9] hover:bg-[#096475] disabled:opacity-60 text-white font-bold text-sm transition-colors cursor-pointer"
           >
-            Se connecter
+            {submitting ? 'Connexion...' : 'Se connecter'}
           </button>
         </form>
-
-        <div className="mt-7 pt-5 border-t border-[#e8f0f1]">
-          <p className="text-xs text-[#6f7d81] mb-2.5">Accès rapide de test :</p>
-          <div className="flex flex-wrap gap-2">
-            {DEMO_USERS.map((u) => (
-              <button
-                key={u.username}
-                type="button"
-                onClick={() => {
-                  setUsername(u.username);
-                  setPassword(u.password);
-                  setError('');
-                }}
-                className="px-3 py-1.5 text-xs font-semibold rounded-md border border-[#dce7e9] bg-[#f8fbfb] text-[#096475] hover:bg-[#e4f5f4] transition-colors cursor-pointer"
-              >
-                {u.role === 'admin' ? 'Admin' : 'Apprenant'} ({u.username})
-              </button>
-            ))}
-          </div>
-        </div>
       </div>
     </div>
   );

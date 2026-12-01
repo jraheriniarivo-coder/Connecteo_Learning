@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, CheckCircle2 } from 'lucide-react';
+import { ArrowLeft, Award, CheckCircle2 } from 'lucide-react';
 import type { Course, UserSession } from '../types';
-import { supabaseClient } from '../lib/supabase';
+import {
+  ensureUserProfile,
+  saveCourseProgressResilient,
+} from '../lib/supabase';
+import { downloadCourseCertificatePng } from '../lib/certificate';
 
 interface CoursePlayerViewProps {
   course: Course;
@@ -30,12 +34,14 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
   const [answers, setAnswers] = useState<Record<string, string | number | number[]>>({});
   const [quizResults, setQuizResults] = useState<Record<number, { score: number; total: number; percent: number }>>({});
   const [saving, setSaving] = useState(false);
+  const [completedScore, setCompletedScore] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const isHtmlCourse = Boolean(course.html_content && (!course.modules || course.modules.length === 0));
 
   const persistCompletion = async (score = 100) => {
     if (previewOnly) {
+      setCompletedScore(score);
       setStatusMessage({
         type: 'success',
         text: `Aperçu validé (score simulé : ${score}%). En mode apprenant, la progression est enregistrée dans Supabase.`,
@@ -45,30 +51,21 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
 
     setSaving(true);
     setStatusMessage(null);
-    const { data: profileData } = await supabaseClient
-      .from('profiles')
-      .select('id')
-      .eq('username', user.username)
-      .maybeSingle();
+    const { profile: profileData, error: profileErr } = await ensureUserProfile(user);
 
     if (!profileData) {
       setSaving(false);
       setStatusMessage({
         type: 'error',
-        text: 'Profil utilisateur introuvable dans Supabase pour enregistrer la progression.',
+        text: profileErr || 'Profil utilisateur introuvable dans Supabase pour enregistrer la progression.',
       });
       return;
     }
 
-    const { error } = await supabaseClient.from('progress').upsert(
-      {
-        user_id: profileData.id,
-        course_id: course.id,
-        completed: true,
-        score,
-        completed_at: new Date().toISOString(),
-      },
-      { onConflict: 'user_id,course_id' }
+    const { error } = await saveCourseProgressResilient(
+      profileData.id,
+      course.id,
+      score
     );
 
     setSaving(false);
@@ -76,14 +73,15 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
     if (error) {
       setStatusMessage({
         type: 'error',
-        text: `Erreur lors de l'enregistrement : ${error.message}`,
+        text: `Erreur lors de l'enregistrement : ${error}`,
       });
       return;
     }
 
+    setCompletedScore(score);
     setStatusMessage({
       type: 'success',
-      text: 'Progression enregistrée avec succès.',
+      text: `Progression et score (${score}%) enregistrés avec succès.`,
     });
     await onCompleted();
   };
@@ -173,13 +171,30 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
 
       {statusMessage && (
         <div
-          className={`px-6 py-3 text-sm font-semibold border-b ${
+          className={`px-6 py-3 text-sm font-semibold border-b flex flex-wrap items-center justify-between gap-3 ${
             statusMessage.type === 'success'
               ? 'bg-[#edf8f7] border-[#bce5e2] text-[#096475]'
               : 'bg-[#fdf2f2] border-[#f5c6cb] text-[#c0392b]'
           }`}
         >
-          {statusMessage.text}
+          <span>{statusMessage.text}</span>
+          {statusMessage.type === 'success' && completedScore !== null && (
+            <button
+              type="button"
+              onClick={() =>
+                downloadCourseCertificatePng({
+                  learnerName: user.name,
+                  courseTitle: course.title,
+                  theme: course.theme,
+                  score: completedScore,
+                })
+              }
+              className="h-8 px-3 rounded-lg bg-[#096475] hover:bg-[#064a57] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Award className="w-3.5 h-3.5" />
+              <span>Télécharger mon certificat</span>
+            </button>
+          )}
         </div>
       )}
 
