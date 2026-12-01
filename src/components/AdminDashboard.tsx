@@ -18,6 +18,11 @@ import type {
   ProgressRecord,
 } from '../types';
 import { UserModal } from './UserModal';
+import {
+  LearnerProfileDrawer,
+  type LearnerAssignmentItem,
+} from './LearnerProfileDrawer';
+import { downloadCsvFile, exportCourseGroupCsv } from '../lib/exportCsv';
 
 export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats';
 
@@ -83,10 +88,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [confirmDeleteAllUsers, setConfirmDeleteAllUsers] = useState(false);
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<Profile | null>(null);
+  const [hoveredProfileId, setHoveredProfileId] = useState<string | null>(null);
+  const [inspectedProfileId, setInspectedProfileId] = useState<string | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
 
   // Results filter
   const [filterResultCourseId, setFilterResultCourseId] = useState('');
+  const [filterResultGroupName, setFilterResultGroupName] = useState('');
   const [filterResultStatus, setFilterResultStatus] = useState('');
   const [filterResultBu, setFilterResultBu] = useState('');
 
@@ -190,21 +198,212 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   }, [profiles, profileSearch, profileBu, profileRole]);
 
-  // Filtered Results
-  const filteredResults = useMemo(() => {
-    return progressList.filter((r) => {
-      if (filterResultCourseId && String(r.course_id) !== String(filterResultCourseId)) {
+  // Formations assignées + obligatoires par apprenant (pour survol + fiche détaillée)
+  const learnerAssignmentsMap = useMemo(() => {
+    const map: Record<string, LearnerAssignmentItem[]> = {};
+    const mandatoryCourses = courses.filter(
+      (c) => (!c.status || c.status === 'published') && c.visibility_mode === 'mandatory'
+    );
+
+    profiles.forEach((p) => {
+      const items: LearnerAssignmentItem[] = [];
+      const seenCourseIds = new Set<number>();
+
+      groups.forEach((g) => {
+        const inGroup = g.participants.some(
+          (part) => part.user_id === p.id || (p.username && part.user_id === p.username)
+        );
+        if (!inGroup) return;
+        const course = courses.find((c) => c.id === g.coursId);
+        if (!course) return;
+        const prog = progressList.find(
+          (r) =>
+            r.course_id === course.id &&
+            (r.user_id === p.id || (p.username && r.user_id === p.username))
+        );
+        seenCourseIds.add(course.id);
+        items.push({
+          courseId: course.id,
+          courseTitle: course.title,
+          theme: course.theme,
+          niveau: course.niveau,
+          sourceLabel: 'Affecté',
+          groupName: g.nom,
+          period: g.dateDebut && g.dateFin ? `${g.dateDebut} → ${g.dateFin}` : '',
+          completed: Boolean(prog?.completed),
+          score: prog?.score ?? null,
+          completedAt: prog?.completed_at ?? null,
+        });
+      });
+
+      if ((p.role || 'apprenant').toLowerCase() !== 'admin') {
+        mandatoryCourses.forEach((mc) => {
+          if (seenCourseIds.has(mc.id)) return;
+          const prog = progressList.find(
+            (r) =>
+              r.course_id === mc.id &&
+              (r.user_id === p.id || (p.username && r.user_id === p.username))
+          );
+          items.push({
+            courseId: mc.id,
+            courseTitle: mc.title,
+            theme: mc.theme,
+            niveau: mc.niveau,
+            sourceLabel: 'Obligatoire',
+            groupName: '',
+            period: mc.deadline ? `Échéance ${mc.deadline.slice(0, 10)}` : '',
+            completed: Boolean(prog?.completed),
+            score: prog?.score ?? null,
+            completedAt: prog?.completed_at ?? null,
+          });
+        });
+      }
+
+      map[p.id] = items;
+    });
+
+    return map;
+  }, [profiles, groups, courses, progressList]);
+
+  const inspectedProfile = useMemo(
+    () => profiles.find((p) => p.id === inspectedProfileId) || null,
+    [profiles, inspectedProfileId]
+  );
+
+  // Noms de groupes uniques pour le filtre Résultats (filtrés par cours si choisi)
+  const availableResultGroups = useMemo(() => {
+    const relevantGroups = filterResultCourseId
+      ? groups.filter((g) => String(g.coursId) === String(filterResultCourseId))
+      : groups;
+    return Array.from(new Set(relevantGroups.map((g) => g.nom).filter(Boolean))).sort();
+  }, [groups, filterResultCourseId]);
+
+  interface ResultRow {
+    key: string;
+    userId: string;
+    learnerName: string;
+    matricule: string;
+    bu: string;
+    fonction: string;
+    courseId: number;
+    courseTitle: string;
+    theme: string;
+    groupName: string;
+    status: 'completed' | 'inprogress' | 'not_started';
+    score: number | null;
+    completedAt: string | null;
+  }
+
+  // Résultats consolidés : si un groupe ou "non commencé" est filtré, inclut tous les participants affectés
+  const filteredResults = useMemo<ResultRow[]>(() => {
+    const useRosterMode = Boolean(filterResultGroupName) || filterResultStatus === 'not_started';
+    const rows: ResultRow[] = [];
+
+    if (useRosterMode) {
+      groups.forEach((g) => {
+        if (filterResultCourseId && String(g.coursId) !== String(filterResultCourseId)) return;
+        if (filterResultGroupName && g.nom !== filterResultGroupName) return;
+        const course = courses.find((c) => c.id === g.coursId);
+
+        g.participants.forEach((part, idx) => {
+          const prof = profiles.find(
+            (p) => p.id === part.user_id || p.username === part.user_id
+          );
+          const prog = progressList.find(
+            (r) =>
+              r.course_id === g.coursId &&
+              (r.user_id === part.user_id ||
+                (prof?.username && r.user_id === prof.username))
+          );
+          const status: ResultRow['status'] = prog
+            ? prog.completed
+              ? 'completed'
+              : 'inprogress'
+            : 'not_started';
+
+          rows.push({
+            key: `${g.id}-${g.nom}-${part.user_id}-${idx}`,
+            userId: part.user_id,
+            learnerName: prof?.full_name || part.nom || prof?.username || part.user_id,
+            matricule: prof?.matricule || part.matricule || '',
+            bu: prof?.bu || part.bu || '',
+            fonction: prof?.fonction || part.fonction || '',
+            courseId: g.coursId,
+            courseTitle: course?.title || `Cours #${g.coursId}`,
+            theme: course?.theme || '',
+            groupName: g.nom,
+            status,
+            score: prog?.score ?? null,
+            completedAt: prog?.completed_at ?? null,
+          });
+        });
+      });
+    } else {
+      progressList.forEach((r, idx) => {
+        const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
+        const course = courses.find((c) => c.id === r.course_id);
+        const matchingGroups = groups
+          .filter(
+            (g) =>
+              g.coursId === r.course_id &&
+              g.participants.some(
+                (part) =>
+                  part.user_id === r.user_id ||
+                  (prof?.id && part.user_id === prof.id) ||
+                  (prof?.username && part.user_id === prof.username)
+              )
+          )
+          .map((g) => g.nom);
+
+        rows.push({
+          key: `${r.user_id}-${r.course_id}-${idx}`,
+          userId: r.user_id,
+          learnerName: prof?.full_name || prof?.username || r.user_id,
+          matricule: prof?.matricule || '',
+          bu: prof?.bu || '',
+          fonction: prof?.fonction || '',
+          courseId: r.course_id,
+          courseTitle: course?.title || `Cours #${r.course_id}`,
+          theme: course?.theme || '',
+          groupName: matchingGroups.join(', '),
+          status: r.completed ? 'completed' : 'inprogress',
+          score: r.score ?? null,
+          completedAt: r.completed_at ?? null,
+        });
+      });
+    }
+
+    return rows.filter((row) => {
+      if (filterResultCourseId && String(row.courseId) !== String(filterResultCourseId)) {
         return false;
       }
-      if (filterResultStatus === 'completed' && !r.completed) return false;
-      if (filterResultStatus === 'inprogress' && r.completed) return false;
-      if (filterResultBu) {
-        const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
-        if ((prof?.bu || '') !== filterResultBu) return false;
-      }
+      if (filterResultStatus && row.status !== filterResultStatus) return false;
+      if (filterResultBu && row.bu !== filterResultBu) return false;
       return true;
     });
-  }, [progressList, profiles, filterResultCourseId, filterResultStatus, filterResultBu]);
+  }, [
+    groups,
+    courses,
+    profiles,
+    progressList,
+    filterResultCourseId,
+    filterResultGroupName,
+    filterResultStatus,
+    filterResultBu,
+  ]);
+
+  const matchedCourseGroupForExport = useMemo(() => {
+    if (!filterResultGroupName) return null;
+    const candidates = groups.filter(
+      (g) =>
+        g.nom === filterResultGroupName &&
+        (!filterResultCourseId || String(g.coursId) === String(filterResultCourseId))
+    );
+    if (candidates.length !== 1) return null;
+    const grp = candidates[0];
+    const course = courses.find((c) => c.id === grp.coursId);
+    return course ? { course, group: grp } : null;
+  }, [groups, courses, filterResultCourseId, filterResultGroupName]);
 
   const avgResultScore = useMemo(() => {
     const scored = filteredResults.filter((r) => typeof r.score === 'number');
@@ -218,14 +417,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       ['full_name', 'username', 'matricule', 'bu', 'fonction', 'role', 'password'],
       ['Marie Dupont', 'm.dupont', 'EMP-1042', 'Commercial', 'Conseiller', 'apprenant', 'Connecteo2026'],
     ];
-    const csvContent = rows.map((r) => r.join(';')).join('\n');
-    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'modele_utilisateurs_connecteo.csv';
-    link.click();
-    URL.revokeObjectURL(url);
+    downloadCsvFile('modele_utilisateurs_connecteo.csv', rows);
   };
 
   const handleCsvChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -276,39 +468,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleExportResultsCsv = () => {
+    if (matchedCourseGroupForExport) {
+      exportCourseGroupCsv({
+        course: matchedCourseGroupForExport.course,
+        group: matchedCourseGroupForExport.group,
+        profiles,
+        progressList,
+      });
+      return;
+    }
+
     const now = new Date();
     const rows: string[][] = [
       [`RAPPORT DE FORMATION - Export du ${now.toLocaleString('fr-FR')}`],
+      ...(filterResultGroupName ? [['Groupe filtré', filterResultGroupName]] : []),
       [],
-      ['Nom', 'Matricule', 'BU', 'Fonction', 'Cours', 'Thématique', 'Statut', 'Score', 'Date de complétion'],
+      [
+        'Nom',
+        'Matricule',
+        'BU',
+        'Fonction',
+        'Cours',
+        'Thématique',
+        'Groupe / Session',
+        'Statut',
+        'Score',
+        'Date de complétion',
+      ],
     ];
 
     filteredResults.forEach((r) => {
-      const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
-      const course = courses.find((c) => c.id === r.course_id);
       rows.push([
-        prof?.full_name || prof?.username || r.user_id,
-        prof?.matricule || '',
-        prof?.bu || '',
-        prof?.fonction || '',
-        course?.title || `Cours #${r.course_id}`,
-        course?.theme || '',
-        r.completed ? 'Terminé' : 'En cours',
+        r.learnerName,
+        r.matricule,
+        r.bu,
+        r.fonction,
+        r.courseTitle,
+        r.theme,
+        r.groupName || '—',
+        r.status === 'completed'
+          ? 'Terminé'
+          : r.status === 'inprogress'
+          ? 'En cours'
+          : 'Non commencé',
         r.score != null ? `${r.score}%` : '—',
-        r.completed_at ? new Date(r.completed_at).toLocaleString('fr-FR') : '—',
+        r.completedAt ? new Date(r.completedAt).toLocaleString('fr-FR') : '—',
       ]);
     });
 
-    const csvContent = rows
-      .map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(';'))
-      .join('\n');
-    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `rapport_formations_${now.toISOString().slice(0, 10)}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
+    downloadCsvFile(`rapport_formations_${now.toISOString().slice(0, 10)}.csv`, rows);
   };
 
   return (
@@ -916,7 +1124,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </span>
           </div>
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl overflow-hidden">
+          <div className="bg-white border border-[#dce7e9] rounded-xl overflow-visible">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
@@ -924,9 +1132,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <th className="py-3 px-4 font-bold">Nom complet</th>
                     <th className="py-3 px-4 font-bold">Identifiant</th>
                     <th className="py-3 px-4 font-bold">Matricule</th>
-                    <th className="py-3 px-4 font-bold">BU</th>
-                    <th className="py-3 px-4 font-bold">Fonction</th>
+                    <th className="py-3 px-4 font-bold">BU / Fonction</th>
                     <th className="py-3 px-4 font-bold">Rôle</th>
+                    <th className="py-3 px-4 font-bold">Formations assignées</th>
                     <th className="py-3 px-4 font-bold text-right">Actions</th>
                   </tr>
                 </thead>
@@ -938,49 +1146,125 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredProfiles.map((p) => (
-                      <tr
-                        key={p.id}
-                        className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
-                      >
-                        <td className="py-3 px-4 font-bold text-[#243238]">
-                          {p.full_name || p.username || '—'}
-                        </td>
-                        <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
-                          {p.username || '—'}
-                        </td>
-                        <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
-                          {p.matricule || '—'}
-                        </td>
-                        <td className="py-3 px-4 text-[#5d6c71]">{p.bu || '—'}</td>
-                        <td className="py-3 px-4 text-[#5d6c71]">{p.fonction || '—'}</td>
-                        <td className="py-3 px-4 capitalize text-[#5d6c71]">{p.role || 'apprenant'}</td>
-                        <td className="py-3 px-4 text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingUser(p);
-                                setUserModalOpen(true);
-                              }}
-                              title="Modifier"
-                              className="h-8 px-2.5 rounded-md border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#096475] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    filteredProfiles.map((p) => {
+                      const assignedItems = learnerAssignmentsMap[p.id] || [];
+                      const doneItemsCount = assignedItems.filter((it) => it.completed).length;
+                      const isHovered = hoveredProfileId === p.id;
+
+                      return (
+                        <tr
+                          key={p.id}
+                          className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                        >
+                          <td className="py-3 px-4 font-bold text-[#243238]">
+                            {p.full_name || p.username || '—'}
+                          </td>
+                          <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
+                            {p.username || '—'}
+                          </td>
+                          <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
+                            {p.matricule || '—'}
+                          </td>
+                          <td className="py-3 px-4 text-[#5d6c71]">
+                            {[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}
+                          </td>
+                          <td className="py-3 px-4 capitalize text-[#5d6c71]">
+                            {p.role || 'apprenant'}
+                          </td>
+                          <td className="py-3 px-4 relative">
+                            <div
+                              className="inline-block relative"
+                              onMouseEnter={() => setHoveredProfileId(p.id)}
+                              onMouseLeave={() => setHoveredProfileId(null)}
                             >
-                              <Pencil className="w-3.5 h-3.5" />
-                              <span>Modifier</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onDeleteProfile(p.id)}
-                              title="Supprimer"
-                              className="h-8 w-8 rounded-md border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] inline-flex items-center justify-center cursor-pointer transition-colors"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))
+                              <button
+                                type="button"
+                                onClick={() => setInspectedProfileId(p.id)}
+                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#00afa9] hover:text-white text-[#096475] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>
+                                  {assignedItems.length} ({doneItemsCount} terminée
+                                  {doneItemsCount > 1 ? 's' : ''})
+                                </span>
+                              </button>
+
+                              {isHovered && (
+                                <div className="hidden md:block absolute left-0 bottom-full mb-2 w-80 bg-white border border-[#dce7e9] rounded-xl shadow-xl p-3.5 z-40 pointer-events-none">
+                                  <p className="text-xs font-black text-[#096475] pb-2 border-b border-[#edf3f4] truncate">
+                                    Formations · {p.full_name || p.username}
+                                  </p>
+                                  {assignedItems.length === 0 ? (
+                                    <p className="text-[11px] text-[#6f7d81] pt-2">
+                                      Aucune formation assignée ou obligatoire.
+                                    </p>
+                                  ) : (
+                                    <ul className="pt-2 space-y-1.5">
+                                      {assignedItems.slice(0, 5).map((item, idx) => (
+                                        <li
+                                          key={`${item.courseId}-${idx}`}
+                                          className="flex items-start justify-between gap-2 text-[11px]"
+                                        >
+                                          <div className="min-w-0">
+                                            <p className="font-semibold text-[#243238] truncate">
+                                              {item.courseTitle}
+                                            </p>
+                                            <p className="text-[#6f7d81] truncate">
+                                              {item.groupName || item.sourceLabel}
+                                            </p>
+                                          </div>
+                                          <span
+                                            className={`font-bold shrink-0 ${
+                                              item.completed
+                                                ? 'text-[#16a34a]'
+                                                : 'text-[#d97706]'
+                                            }`}
+                                          >
+                                            {item.completed ? 'Terminé' : 'En attente'}
+                                          </span>
+                                        </li>
+                                      ))}
+                                      {assignedItems.length > 5 && (
+                                        <li className="text-[11px] text-[#096475] font-semibold pt-1">
+                                          + {assignedItems.length - 5} autre(s) formation(s)…
+                                        </li>
+                                      )}
+                                    </ul>
+                                  )}
+                                  <p className="text-[10px] text-[#748186] mt-2 pt-1.5 border-t border-[#edf3f4]">
+                                    Cliquez pour ouvrir la fiche détaillée
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingUser(p);
+                                  setUserModalOpen(true);
+                                }}
+                                title="Modifier"
+                                className="h-8 px-2.5 rounded-md border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#096475] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                <span>Modifier</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDeleteProfile(p.id)}
+                                title="Supprimer"
+                                className="h-8 w-8 rounded-md border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] inline-flex items-center justify-center cursor-pointer transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -998,7 +1282,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 Résultats des formations
               </h1>
               <p className="text-sm text-[#66757a] mt-0.5">
-                Suivez les complétions, scores et exportez les données au format CSV.
+                Suivez les complétions par cours ou par groupe assigné et exportez vos rapports CSV.
               </p>
             </div>
             <button
@@ -1007,20 +1291,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
-              <span>Exporter en CSV</span>
+              <span>
+                {matchedCourseGroupForExport
+                  ? `Exporter le groupe (${matchedCourseGroupForExport.group.nom})`
+                  : 'Exporter en CSV'}
+              </span>
             </button>
           </div>
 
           <div className="bg-white border border-[#dce7e9] rounded-xl p-4 flex flex-wrap items-center gap-3">
             <select
               value={filterResultCourseId}
-              onChange={(e) => setFilterResultCourseId(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white min-w-[220px]"
+              onChange={(e) => {
+                setFilterResultCourseId(e.target.value);
+                setFilterResultGroupName('');
+              }}
+              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white min-w-[210px]"
             >
               <option value="">Tous les cours</option>
               {courses.map((c) => (
                 <option key={c.id} value={String(c.id)}>
                   {c.title}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={filterResultGroupName}
+              onChange={(e) => setFilterResultGroupName(e.target.value)}
+              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white min-w-[190px]"
+            >
+              <option value="">Tous les groupes assignés</option>
+              {availableResultGroups.map((gName) => (
+                <option key={gName} value={gName}>
+                  {gName}
                 </option>
               ))}
             </select>
@@ -1033,6 +1337,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <option value="">Tous les statuts</option>
               <option value="completed">Terminé</option>
               <option value="inprogress">En cours</option>
+              <option value="not_started">Non commencé</option>
             </select>
 
             <select
@@ -1048,11 +1353,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ))}
             </select>
 
-            {(filterResultCourseId || filterResultStatus || filterResultBu) && (
+            {(filterResultCourseId ||
+              filterResultGroupName ||
+              filterResultStatus ||
+              filterResultBu) && (
               <button
                 type="button"
                 onClick={() => {
                   setFilterResultCourseId('');
+                  setFilterResultGroupName('');
                   setFilterResultStatus('');
                   setFilterResultBu('');
                 }}
@@ -1065,7 +1374,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
-              <p className="text-xs font-semibold text-[#6f7d81]">Total lignes</p>
+              <p className="text-xs font-semibold text-[#6f7d81]">
+                {filterResultGroupName ? 'Effectif du groupe' : 'Total lignes'}
+              </p>
               <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
                 {filteredResults.length}
               </p>
@@ -1073,7 +1384,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
               <p className="text-xs font-semibold text-[#6f7d81]">Cours terminés</p>
               <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
-                {filteredResults.filter((r) => r.completed).length}
+                {filteredResults.filter((r) => r.status === 'completed').length}
               </p>
             </div>
             <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
@@ -1085,7 +1396,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
               <p className="text-xs font-semibold text-[#6f7d81]">Apprenants uniques</p>
               <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
-                {new Set(filteredResults.map((r) => r.user_id)).size}
+                {new Set(filteredResults.map((r) => r.userId)).size}
               </p>
             </div>
           </div>
@@ -1097,6 +1408,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
                     <th className="py-3 px-4 font-bold">Apprenant</th>
                     <th className="py-3 px-4 font-bold">Cours</th>
+                    <th className="py-3 px-4 font-bold">Groupe assigné</th>
                     <th className="py-3 px-4 font-bold">Statut</th>
                     <th className="py-3 px-4 font-bold text-right">Score</th>
                     <th className="py-3 px-4 font-bold">Date de complétion</th>
@@ -1105,54 +1417,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <tbody>
                   {filteredResults.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-10 text-center text-[#6f7d81]">
+                      <td colSpan={6} className="py-10 text-center text-[#6f7d81]">
                         Aucun résultat enregistré pour ces filtres.
                       </td>
                     </tr>
                   ) : (
-                    filteredResults.map((r, idx) => {
-                      const prof = profiles.find(
-                        (p) => p.id === r.user_id || p.username === r.user_id
-                      );
-                      const course = courses.find((c) => c.id === r.course_id);
-                      return (
-                        <tr
-                          key={`${r.user_id}-${r.course_id}-${idx}`}
-                          className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
-                        >
-                          <td className="py-3 px-4">
-                            <div className="font-semibold text-[#243238]">
-                              {prof?.full_name || prof?.username || r.user_id}
+                    filteredResults.map((r) => (
+                      <tr
+                        key={r.key}
+                        className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                      >
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-[#243238]">
+                            {r.learnerName}
+                          </div>
+                          {(r.bu || r.matricule) && (
+                            <div className="text-[11px] text-[#6f7d81]">
+                              {[r.bu, r.matricule].filter(Boolean).join(' · ')}
                             </div>
-                            {(prof?.bu || prof?.matricule) && (
-                              <div className="text-[11px] text-[#6f7d81]">
-                                {[prof?.bu, prof?.matricule].filter(Boolean).join(' · ')}
-                              </div>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-[#5d6c71]">
-                            {course?.title || `Cours #${r.course_id}`}
-                          </td>
-                          <td className="py-3 px-4 font-semibold">
-                            <span
-                              className={
-                                r.completed ? 'text-[#16a34a]' : 'text-[#d97706]'
-                              }
-                            >
-                              {r.completed ? 'Terminé' : 'En cours'}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#243238]">
-                            {r.score != null ? `${r.score}%` : '—'}
-                          </td>
-                          <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
-                            {r.completed_at
-                              ? new Date(r.completed_at).toLocaleString('fr-FR')
-                              : '—'}
-                          </td>
-                        </tr>
-                      );
-                    })
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-[#5d6c71]">{r.courseTitle}</td>
+                        <td className="py-3 px-4 text-[#5d6c71]">
+                          {r.groupName || '—'}
+                        </td>
+                        <td className="py-3 px-4 font-semibold">
+                          <span
+                            className={
+                              r.status === 'completed'
+                                ? 'text-[#16a34a]'
+                                : r.status === 'inprogress'
+                                ? 'text-[#d97706]'
+                                : 'text-[#6f7d81]'
+                            }
+                          >
+                            {r.status === 'completed'
+                              ? 'Terminé'
+                              : r.status === 'inprogress'
+                              ? 'En cours'
+                              : 'Non commencé'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#243238]">
+                          {r.score != null ? `${r.score}%` : '—'}
+                        </td>
+                        <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
+                          {r.completedAt
+                            ? new Date(r.completedAt).toLocaleString('fr-FR')
+                            : '—'}
+                        </td>
+                      </tr>
+                    ))
                   )}
                 </tbody>
               </table>
@@ -1169,6 +1484,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           setEditingUser(null);
         }}
         onSaved={onRefreshData}
+      />
+
+      <LearnerProfileDrawer
+        profile={inspectedProfile}
+        items={inspectedProfile ? learnerAssignmentsMap[inspectedProfile.id] || [] : []}
+        onClose={() => setInspectedProfileId(null)}
       />
     </div>
   );

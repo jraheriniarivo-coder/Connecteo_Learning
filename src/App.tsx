@@ -24,6 +24,7 @@ import {
 } from './lib/supabase';
 import { LoginView } from './components/LoginView';
 import { TopBar, type NavItem } from './components/TopBar';
+import { SidebarNav } from './components/SidebarNav';
 import { AdminDashboard, type AdminTab } from './components/AdminDashboard';
 import { LearnerView, type LearnerTab } from './components/LearnerView';
 import { CourseModal } from './components/CourseModal';
@@ -83,6 +84,7 @@ export default function App() {
   const [copiedSql, setCopiedSql] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifLoading, setNotifLoading] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Modals & Player
   const [courseModalOpen, setCourseModalOpen] = useState(false);
@@ -378,8 +380,8 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#f4f7f8]">
-      <TopBar
+    <div className="min-h-screen flex bg-[#f4f7f8]">
+      <SidebarNav
         user={user}
         navItems={workspaceMode === 'admin' ? ADMIN_NAV : LEARNER_NAV}
         activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
@@ -400,9 +402,25 @@ export default function App() {
           void refreshNotifications();
         }}
         onLogout={handleLogout}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-8 space-y-6">
+      <div className="flex-1 min-w-0 flex flex-col">
+        <TopBar
+          user={user}
+          navItems={workspaceMode === 'admin' ? ADMIN_NAV : LEARNER_NAV}
+          activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
+          workspaceMode={workspaceMode}
+          pendingNotifCount={pendingRequests.length}
+          onOpenNotifications={() => {
+            setNotifOpen(true);
+            void refreshNotifications();
+          }}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        />
+
+        <main className="flex-1 w-full max-w-[1360px] mx-auto px-4 sm:px-8 py-7 space-y-6">
         {connectionError && (
           <div
             role="alert"
@@ -497,6 +515,7 @@ export default function App() {
       <footer className="border-t border-[#e2ecee] bg-white/70 py-5 px-6 text-center text-xs text-[#6f7d81]">
         © 2026 Connecteo — Tous droits réservés.
       </footer>
+      </div>
 
       <CourseModal
         open={courseModalOpen}
@@ -531,6 +550,8 @@ export default function App() {
       <SessionModal
         course={sessionCourse}
         groups={groups}
+        profiles={profiles}
+        progressList={progressList}
         onClose={() => setSessionCourse(null)}
       />
 

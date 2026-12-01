@@ -1,0 +1,163 @@
+import React from 'react';
+import { X, Download, CheckCircle2, Clock } from 'lucide-react';
+import type { Profile } from '../types';
+import { exportLearnerSummaryCsv } from '../lib/exportCsv';
+
+export interface LearnerAssignmentItem {
+  courseId: number;
+  courseTitle: string;
+  theme: string;
+  niveau: number;
+  sourceLabel: 'Affecté' | 'Obligatoire';
+  groupName: string;
+  period: string;
+  completed: boolean;
+  score: number | null;
+  completedAt: string | null;
+}
+
+interface LearnerProfileDrawerProps {
+  profile: Profile | null;
+  items: LearnerAssignmentItem[];
+  onClose: () => void;
+}
+
+export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
+  profile,
+  items,
+  onClose,
+}) => {
+  if (!profile) return null;
+
+  const completedCount = items.filter((i) => i.completed).length;
+  const scored = items.filter((i) => typeof i.score === 'number');
+  const avgScore =
+    scored.length > 0
+      ? Math.round(scored.reduce((s, i) => s + Number(i.score || 0), 0) / scored.length)
+      : null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-[#0d272c]/45 backdrop-blur-[2px]">
+      <div className="flex-1" onClick={onClose} />
+      <div className="w-full max-w-xl bg-white h-full border-l border-[#dce7e9] flex flex-col shadow-2xl">
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-[#e5eeee] bg-[#f8fbfb] flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h3 className="text-base font-black text-[#096475] truncate">
+              {profile.full_name || profile.username}
+            </h3>
+            <p className="text-xs text-[#6f7d81] truncate mt-0.5">
+              {[
+                profile.username ? `@${profile.username}` : null,
+                profile.matricule ? `Matricule ${profile.matricule}` : null,
+                profile.bu,
+                profile.fonction,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fermer la fiche"
+            className="h-9 w-9 rounded-lg border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#46575c] flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Summary metrics */}
+        <div className="px-6 py-4 border-b border-[#edf3f4] grid grid-cols-3 gap-3 bg-white">
+          <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
+            <p className="text-[11px] font-semibold text-[#6f7d81]">Assignées</p>
+            <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
+              {items.length}
+            </p>
+          </div>
+          <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
+            <p className="text-[11px] font-semibold text-[#6f7d81]">Terminées</p>
+            <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
+              {completedCount} / {items.length}
+            </p>
+          </div>
+          <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
+            <p className="text-[11px] font-semibold text-[#6f7d81]">Score moyen</p>
+            <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
+              {avgScore != null ? `${avgScore}%` : '—'}
+            </p>
+          </div>
+        </div>
+
+        {/* Assigned courses list */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-3">
+          <div className="flex items-center justify-between gap-2 pb-1">
+            <h4 className="text-xs font-bold text-[#096475]">
+              Formations assignées et obligatoires
+            </h4>
+            {items.length > 0 && (
+              <button
+                type="button"
+                onClick={() => exportLearnerSummaryCsv({ profile, items })}
+                className="h-8 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#dff2f0] text-[#096475] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Exporter CSV</span>
+              </button>
+            )}
+          </div>
+
+          {items.length === 0 ? (
+            <div className="p-8 rounded-xl border border-[#e4ecee] bg-[#fbfdfd] text-center text-sm text-[#6f7d81]">
+              Aucune formation assignée à ce collaborateur pour le moment.
+            </div>
+          ) : (
+            <div className="border border-[#e4ecee] rounded-xl overflow-hidden divide-y divide-[#edf3f4]">
+              {items.map((it, idx) => (
+                <div
+                  key={`${it.courseId}-${it.groupName}-${idx}`}
+                  className="p-4 bg-white hover:bg-[#fafcfd] flex items-start justify-between gap-4"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-sm font-bold text-[#243238] leading-snug">
+                      {it.courseTitle}
+                    </p>
+                    <p className="text-xs text-[#6f7d81]">
+                      {it.theme} · Niveau {it.niveau} · {it.sourceLabel}
+                      {it.groupName ? ` · Groupe : ${it.groupName}` : ''}
+                    </p>
+                    {it.period && (
+                      <p className="text-[11px] font-mono-tabular text-[#748186]">
+                        Période : {it.period}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="text-right shrink-0 space-y-1">
+                    <div
+                      className={`inline-flex items-center gap-1 text-xs font-bold ${
+                        it.completed ? 'text-[#16a34a]' : 'text-[#d97706]'
+                      }`}
+                    >
+                      {it.completed ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <Clock className="w-3.5 h-3.5" />
+                      )}
+                      <span>{it.completed ? 'Terminé' : 'En attente'}</span>
+                    </div>
+                    {it.score != null && (
+                      <p className="text-xs font-mono-tabular font-bold text-[#096475]">
+                        Score : {it.score}%
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
