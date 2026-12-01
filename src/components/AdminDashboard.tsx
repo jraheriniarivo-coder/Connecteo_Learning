@@ -10,6 +10,10 @@ import {
   Eye,
   UserPlus,
   FileDown,
+  CheckCircle2,
+  Award,
+  Clock,
+  ArrowRight,
 } from 'lucide-react';
 import type {
   Course,
@@ -22,16 +26,26 @@ import {
   LearnerProfileDrawer,
   type LearnerAssignmentItem,
 } from './LearnerProfileDrawer';
+import { ActivityChart } from './ActivityChart';
 import { downloadCsvFile, exportCourseGroupCsv } from '../lib/exportCsv';
+import {
+  APP_STRINGS,
+  getInitials,
+  parseDurationHours,
+  type AppLanguage,
+} from '../lib/i18n';
 
 export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats';
 
 interface AdminDashboardProps {
   activeTab: AdminTab;
+  userName: string;
+  lang: AppLanguage;
   courses: Course[];
   groups: EnrollmentGroup[];
   profiles: Profile[];
   progressList: ProgressRecord[];
+  onNavigateTab: (tab: AdminTab) => void;
   onAddCourse: () => void;
   onEditCourse: (course: Course) => void;
   onPreviewCourse: (course: Course) => void;
@@ -47,6 +61,12 @@ interface AdminDashboardProps {
 const THEMES = ['Management', 'Communication', 'Commerciale', 'Relation client', 'Soft skills'];
 const THEME_COLORS = ['#00afa9', '#096475', '#ffa900', '#7200a9', '#8bbec0'];
 
+const COURSE_ART_STYLES = [
+  'bg-gradient-to-br from-[#d8f5ef] to-[#8adbd0] text-[#087d78]',
+  'bg-gradient-to-br from-[#e6eeff] to-[#b9caff] text-[#526eb2]',
+  'bg-gradient-to-br from-[#fff0d9] to-[#f5cc91] text-[#a96c2d]',
+];
+
 const VISIBILITY_LABELS: Record<string, string> = {
   assigned_only: 'Affectation uniquement',
   auto_enrollment_with_validation: 'Auto-inscription validée',
@@ -56,10 +76,13 @@ const VISIBILITY_LABELS: Record<string, string> = {
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   activeTab,
+  userName,
+  lang,
   courses,
   groups,
   profiles,
   progressList,
+  onNavigateTab,
   onAddCourse,
   onEditCourse,
   onPreviewCourse,
@@ -71,6 +94,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onDeleteAllProfiles,
   onRefreshData,
 }) => {
+  const t = APP_STRINGS[lang];
+
   // Course filters
   const [filterTheme, setFilterTheme] = useState('');
   const [filterTitle, setFilterTitle] = useState('');
@@ -99,14 +124,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterResultBu, setFilterResultBu] = useState('');
 
   // Derived Global KPIs
+  const activeLearnersCount = useMemo(
+    () => profiles.filter((p) => (p.role || 'apprenant').toLowerCase() !== 'admin').length,
+    [profiles]
+  );
+
   const totalTargeted = useMemo(
     () => groups.reduce((acc, g) => acc + g.participants.length, 0),
     [groups]
   );
+
   const totalCompleted = useMemo(
     () => progressList.filter((p) => p.completed).length,
     [progressList]
   );
+
   const avgCompletion = useMemo(() => {
     if (totalTargeted > 0) {
       return Math.min(100, Math.round((totalCompleted / totalTargeted) * 100));
@@ -114,17 +146,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return 0;
   }, [totalTargeted, totalCompleted]);
 
+  const globalAvgScore = useMemo(() => {
+    const scored = progressList.filter(
+      (p) => p.completed && typeof p.score === 'number'
+    );
+    if (scored.length === 0) return null;
+    const sum = scored.reduce((acc, p) => acc + Number(p.score || 0), 0);
+    return Math.round(sum / scored.length);
+  }, [progressList]);
+
+  const validatedHours = useMemo(() => {
+    const sum = progressList
+      .filter((p) => p.completed)
+      .reduce((acc, p) => {
+        const course = courses.find((c) => c.id === p.course_id);
+        return acc + parseDurationHours(course?.duree);
+      }, 0);
+    return Math.round(sum * 10) / 10;
+  }, [progressList, courses]);
+
   const themeBreakdown = useMemo(() => {
     const total = courses.length || 1;
     let offset = 0;
-    return THEMES.map((t, idx) => {
-      const count = courses.filter((c) => c.theme === t).length;
+    return THEMES.map((themeName, idx) => {
+      const themeCourses = courses.filter((c) => c.theme === themeName);
+      const count = themeCourses.length;
       const pct = (count / total) * 100;
-      const item = { theme: t, count, pct, offset, color: THEME_COLORS[idx] };
+
+      const courseIds = new Set(themeCourses.map((c) => c.id));
+      const targeted = groups
+        .filter((g) => courseIds.has(g.coursId))
+        .reduce((s, g) => s + g.participants.length, 0);
+      const completed = progressList.filter(
+        (p) => courseIds.has(p.course_id) && p.completed
+      ).length;
+      const masteryPct =
+        targeted > 0
+          ? Math.min(100, Math.round((completed / targeted) * 100))
+          : completed > 0
+          ? 100
+          : 0;
+
+      const item = {
+        theme: themeName,
+        count,
+        pct,
+        offset,
+        color: THEME_COLORS[idx],
+        targeted,
+        completed,
+        masteryPct,
+      };
       offset += pct;
       return item;
     });
-  }, [courses]);
+  }, [courses, groups, progressList]);
 
   const visibilityRows = useMemo(() => {
     return Object.entries(VISIBILITY_LABELS)
@@ -149,6 +225,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       })
       .filter((r) => r.count > 0);
   }, [courses, groups, progressList]);
+
+  // Activité récente consolidée pour le tableau du Tableau de bord
+  const recentActivityRows = useMemo(() => {
+    return progressList.slice(0, 6).map((r, idx) => {
+      const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
+      const course = courses.find((c) => c.id === r.course_id);
+      const deadline = course?.deadline ? new Date(course.deadline) : null;
+      const isLate = !r.completed && deadline && deadline < new Date();
+      return {
+        key: `${r.user_id}-${r.course_id}-${idx}`,
+        learnerName: prof?.full_name || prof?.username || r.user_id,
+        courseTitle: course?.title || `Cours #${r.course_id}`,
+        progressPct: r.completed ? 100 : 50,
+        status: r.completed ? 'completed' : isLate ? 'late' : 'inprogress',
+        score: r.score ?? null,
+      };
+    });
+  }, [progressList, profiles, courses]);
 
   // Filtered Courses
   const uniqueThemes = useMemo(
@@ -520,70 +614,391 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* VUE GLOBALE */}
       {activeTab === 'global' && (
-        <div className="space-y-6">
-          <div>
-            <h1 className="text-2xl font-black tracking-tight text-[#096475]">
-              Tableau de bord global
-            </h1>
-            <p className="text-sm text-[#66757a] mt-1">
-              Vue consolidée du catalogue, des cohortes et de la complétion.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Total cours</p>
-              <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {courses.length}
+        <div className="space-y-5">
+          {/* Welcome row inspiré Connecteo Learning */}
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1.5">
+                {t.overview}
               </p>
-              <p className="text-xs text-[#748186] mt-1 tabular-nums">
-                {courses.filter((c) => c.status === 'published').length} publié(s)
-              </p>
+              <h1 className="font-display text-[26px] font-extrabold tracking-tight text-[#172b36] leading-tight">
+                {t.greetingPrefix} {userName}{' '}
+                <span className="text-[#00afa9] text-xl" aria-hidden="true">
+                  ✳
+                </span>
+              </h1>
+              <p className="text-xs text-[#71818a] mt-1.5">{t.welcomeAdminSub}</p>
             </div>
 
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Groupes actifs</p>
-              <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {groups.length}
-              </p>
-              <p className="text-xs text-[#748186] mt-1 tabular-nums">
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleExportResultsCsv}
+                className="h-9 px-3.5 rounded-lg border border-[#dce6e8] bg-white hover:bg-[#f6f9fa] text-[#53666f] text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{t.exportData}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onAddCourse}
+                className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold shadow-xs flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{t.newCourse}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 4 KPI Cards avec pastilles iconiques teintées */}
+          <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <article className="connecteo-panel p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#64777f]">
+                <span>{t.activeLearners}</span>
+                <span className="w-8 h-8 rounded-[9px] bg-[#e7f7f5] text-[#069a93] flex items-center justify-center">
+                  <Users className="w-4 h-4" />
+                </span>
+              </div>
+              <div className="font-display text-[28px] font-extrabold tracking-tight text-[#172b36] my-2.5 tabular-nums">
+                {activeLearnersCount}
+              </div>
+              <div className="text-[11px] text-[#71818a] tabular-nums">
+                <span className="font-bold text-[#078b76]">{groups.length}</span> groupe(s) ·{' '}
                 {totalTargeted} affectation(s)
-              </p>
+              </div>
+            </article>
+
+            <article className="connecteo-panel p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#64777f]">
+                <span>{t.completionRate}</span>
+                <span className="w-8 h-8 rounded-[9px] bg-[#eaf1ff] text-[#5179c6] flex items-center justify-center">
+                  <CheckCircle2 className="w-4 h-4" />
+                </span>
+              </div>
+              <div className="font-display text-[28px] font-extrabold tracking-tight text-[#172b36] my-2.5 tabular-nums">
+                {avgCompletion}
+                <span className="text-base ml-0.5 font-bold text-[#71818a]">%</span>
+              </div>
+              <div className="text-[11px] text-[#71818a] tabular-nums">
+                <span className="font-bold text-[#078b76]">{totalCompleted}</span> validation(s)
+                enregistrée(s)
+              </div>
+            </article>
+
+            <article className="connecteo-panel p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#64777f]">
+                <span>{t.avgScore}</span>
+                <span className="w-8 h-8 rounded-[9px] bg-[#f0eaff] text-[#8563c4] flex items-center justify-center">
+                  <Award className="w-4 h-4" />
+                </span>
+              </div>
+              <div className="font-display text-[28px] font-extrabold tracking-tight text-[#172b36] my-2.5 tabular-nums">
+                {globalAvgScore != null ? (
+                  <>
+                    {globalAvgScore}
+                    <span className="text-base ml-0.5 font-bold text-[#71818a]">%</span>
+                  </>
+                ) : (
+                  '—'
+                )}
+              </div>
+              <div className="text-[11px] text-[#71818a] tabular-nums">
+                Sur les évaluations notées
+              </div>
+            </article>
+
+            <article className="connecteo-panel p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#64777f]">
+                <span>{t.hoursLearned}</span>
+                <span className="w-8 h-8 rounded-[9px] bg-[#fff2e4] text-[#d28b3e] flex items-center justify-center">
+                  <Clock className="w-4 h-4" />
+                </span>
+              </div>
+              <div className="font-display text-[28px] font-extrabold tracking-tight text-[#172b36] my-2.5 tabular-nums">
+                {validatedHours}
+                <span className="text-base ml-1 font-bold text-[#71818a]">h</span>
+              </div>
+              <div className="text-[11px] text-[#71818a] tabular-nums">
+                {courses.length} formation(s) au catalogue
+              </div>
+            </article>
+          </section>
+
+          {/* Activité d'apprentissage + Priorités par thématique */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+            <div className="xl:col-span-7">
+              <ActivityChart
+                progressList={progressList}
+                targetDenominator={Math.max(1, totalTargeted || courses.length)}
+                lang={lang}
+              />
             </div>
 
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Complétion moyenne</p>
-              <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {avgCompletion}%
-              </p>
-              <p className="text-xs text-[#748186] mt-1 tabular-nums">
-                {totalCompleted} validation(s) enregistrée(s)
-              </p>
-            </div>
+            <section className="xl:col-span-5 connecteo-panel p-5 flex flex-col justify-between">
+              <div className="flex items-start justify-between gap-3 mb-4">
+                <div>
+                  <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                    {t.themePriorities}
+                  </h2>
+                  <p className="text-xs text-[#71818a] mt-1">{t.themePrioritiesSub}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('cours')}
+                  className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  {t.seeAll}
+                </button>
+              </div>
 
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Utilisateurs enregistrés</p>
-              <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {profiles.length}
-              </p>
-              <p className="text-xs text-[#748186] mt-1 tabular-nums">
-                {profiles.filter((p) => p.role !== 'admin').length} apprenant(s)
-              </p>
-            </div>
+              <div className="space-y-4">
+                {themeBreakdown.map((item) => {
+                  const statusText =
+                    item.count === 0
+                      ? 'Aucun cours'
+                      : item.masteryPct >= 75
+                      ? 'Maîtrisé'
+                      : item.targeted > 0
+                      ? 'En cours'
+                      : 'À planifier';
+                  return (
+                    <div key={item.theme}>
+                      <div className="flex items-center justify-between text-xs font-semibold text-[#172b36] mb-1.5">
+                        <span>{item.theme}</span>
+                        <span className="text-[11px] font-bold text-[#087c78] tabular-nums">
+                          {statusText} · {item.masteryPct}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-[#edf2f3] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{
+                            width: `${item.masteryPct}%`,
+                            backgroundColor: item.color,
+                          }}
+                        />
+                      </div>
+                      <p className="text-[10px] text-[#71818a] mt-1 tabular-nums">
+                        {item.count} module(s) · {item.completed} validation(s)
+                        {item.targeted > 0 ? ` sur ${item.targeted} affecté(s)` : ''}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Répartition par thématique */}
-            <div className="lg:col-span-5 bg-white border border-[#dce7e9] rounded-xl p-6 space-y-5">
-              <h2 className="text-base font-bold text-[#096475]">
-                Répartition par thématique
-              </h2>
+          {/* Formations récentes & à suivre (Cartes avec anneaux concentriques) */}
+          <section className="connecteo-panel p-5">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                  {t.featuredCourses}
+                </h2>
+                <p className="text-xs text-[#71818a] mt-1">{t.featuredCoursesSub}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('cours')}
+                className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
+              >
+                {t.viewCatalog}
+              </button>
+            </div>
 
+            {courses.length === 0 ? (
+              <p className="text-xs text-[#71818a] py-6 text-center">
+                Aucun cours enregistré. Cliquez sur &laquo; {t.newCourse} &raquo; pour démarrer.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {courses.slice(0, 3).map((c, idx) => {
+                  const targeted = groups
+                    .filter((g) => g.coursId === c.id)
+                    .reduce((s, g) => s + g.participants.length, 0);
+                  const completed = progressList.filter(
+                    (p) => p.course_id === c.id && p.completed
+                  ).length;
+                  const pct =
+                    targeted > 0
+                      ? Math.min(100, Math.round((completed / targeted) * 100))
+                      : completed > 0
+                      ? 100
+                      : 0;
+                  const artClass = COURSE_ART_STYLES[idx % COURSE_ART_STYLES.length];
+
+                  return (
+                    <article
+                      key={c.id}
+                      className="border border-[#e5ecee] rounded-xl overflow-hidden bg-white hover:border-[#00afa9] transition-colors flex flex-col"
+                    >
+                      <div
+                        className={`course-art-header h-24 px-4 flex items-center justify-center ${artClass}`}
+                      >
+                        <span className="absolute top-2.5 left-2.5 px-2 py-1 rounded bg-white/85 text-[10px] font-bold text-[#172b36] z-10">
+                          {c.theme}
+                        </span>
+                        <span className="relative z-10 font-display text-2xl font-extrabold tracking-tight">
+                          Niv. {c.niveau}
+                        </span>
+                      </div>
+
+                      <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                        <div>
+                          <h3 className="font-display text-[13px] font-bold text-[#172b36] leading-snug line-clamp-2 min-h-[36px]">
+                            {c.title}
+                          </h3>
+                          <div className="flex items-center justify-between text-[11px] text-[#71818a] mt-1.5">
+                            <span>{c.type === 'obligatoire' ? 'Obligatoire' : 'Information'}</span>
+                            <span className="tabular-nums">{c.duree}</span>
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-[#71818a] mb-1.5 tabular-nums">
+                            <span>{completed} validation(s)</span>
+                            <strong className="text-[#172b36]">{pct}%</strong>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-[#edf2f3] overflow-hidden">
+                            <div
+                              className="h-full bg-[#00afa9] rounded-full transition-all"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+
+                          <div className="mt-3 flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => onPreviewCourse(c)}
+                              className="flex-1 h-8 rounded-md border border-[#dfe9e9] bg-white hover:bg-[#effaf8] text-[#087f7a] text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                            >
+                              <span>Aperçu</span>
+                              <ArrowRight className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onAssignCourse(c)}
+                              className="h-8 px-2.5 rounded-md bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] text-[11px] font-bold cursor-pointer transition-colors"
+                            >
+                              Affecter
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Activité récente des apprenants */}
+          <section className="connecteo-panel p-5">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                  {t.recentActivity}
+                </h2>
+                <p className="text-xs text-[#71818a] mt-1">{t.recentActivitySub}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('resultats')}
+                className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
+              >
+                {t.viewReport}
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#e5ecee] text-[10px] tracking-[0.7px] text-[#9aa7ac] uppercase">
+                    <th className="py-2.5 px-3 font-bold">Apprenant</th>
+                    <th className="py-2.5 px-3 font-bold">Formation</th>
+                    <th className="py-2.5 px-3 font-bold">Progression</th>
+                    <th className="py-2.5 px-3 font-bold text-right">Score</th>
+                    <th className="py-2.5 px-3 font-bold text-right">Statut</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#f0f3f4]">
+                  {recentActivityRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-7 text-center text-[#71818a]">
+                        Aucune activité enregistrée pour le moment.
+                      </td>
+                    </tr>
+                  ) : (
+                    recentActivityRows.map((row) => (
+                      <tr key={row.key} className="hover:bg-[#f8fbfb]">
+                        <td className="py-3 px-3">
+                          <div className="flex items-center gap-2.5">
+                            <span className="w-7 h-7 rounded-full bg-[#e9f2f3] text-[#536d77] text-[10px] font-bold flex items-center justify-center shrink-0">
+                              {getInitials(row.learnerName)}
+                            </span>
+                            <span className="font-bold text-[#172b36]">
+                              {row.learnerName}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-[#586d76]">{row.courseTitle}</td>
+                        <td className="py-3 px-3">
+                          <div className="flex items-center gap-2">
+                            <div className="w-20 h-1.5 rounded-full bg-[#edf2f3] overflow-hidden">
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${row.progressPct}%`,
+                                  backgroundColor:
+                                    row.status === 'completed' ? '#29a779' : '#00afa9',
+                                }}
+                              />
+                            </div>
+                            <span className="text-[11px] font-mono-tabular text-[#586d76]">
+                              {row.progressPct}%
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono-tabular font-semibold text-[#172b36]">
+                          {row.score != null ? `${row.score}%` : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-right">
+                          <span
+                            className={`inline-block px-2 py-1 rounded-[5px] text-[10px] font-bold ${
+                              row.status === 'completed'
+                                ? 'bg-[#e7f7ef] text-[#26845c]'
+                                : row.status === 'late'
+                                ? 'bg-[#fff0e8] text-[#bc7545]'
+                                : 'bg-[#eaf1ff] text-[#5576bd]'
+                            }`}
+                          >
+                            {row.status === 'completed'
+                              ? 'Terminé'
+                              : row.status === 'late'
+                              ? 'En retard'
+                              : 'En cours'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Donut + Récapitulatif par visibilité */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-5 connecteo-panel p-5 space-y-4">
+              <h2 className="text-[15px] font-bold text-[#172b36]">
+                Répartition du catalogue
+              </h2>
               <div className="flex flex-col sm:flex-row items-center gap-6">
-                <svg viewBox="0 0 36 36" className="w-40 h-40 shrink-0 -rotate-90">
+                <svg viewBox="0 0 36 36" className="w-36 h-36 shrink-0 -rotate-90">
                   <circle
                     cx="18"
                     cy="18"
@@ -610,7 +1025,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     )}
                 </svg>
 
-                <div className="flex-1 w-full space-y-2.5">
+                <div className="flex-1 w-full space-y-2">
                   {themeBreakdown.map((item) => (
                     <div
                       key={item.theme}
@@ -621,11 +1036,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           className="w-2.5 h-2.5 rounded-xs shrink-0"
                           style={{ backgroundColor: item.color }}
                         />
-                        <span className="font-semibold text-[#243238] truncate">
+                        <span className="font-semibold text-[#172b36] truncate">
                           {item.theme}
                         </span>
                       </div>
-                      <span className="font-mono-tabular text-[#5d6c71] shrink-0">
+                      <span className="font-mono-tabular text-[#71818a] shrink-0">
                         {item.count}
                       </span>
                     </div>
@@ -634,27 +1049,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            {/* Récapitulatif par mode de visibilité */}
-            <div className="lg:col-span-7 bg-white border border-[#dce7e9] rounded-xl p-6 space-y-4">
-              <h2 className="text-base font-bold text-[#096475]">
-                Récapitulatif par type de visibilité
+            <div className="lg:col-span-7 connecteo-panel p-5 space-y-4">
+              <h2 className="text-[15px] font-bold text-[#172b36]">
+                Récapitulatif par mode de visibilité
               </h2>
 
-              <div className="overflow-x-auto border border-[#e4ecee] rounded-lg">
+              <div className="overflow-x-auto border border-[#e5ecee] rounded-lg">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
-                      <th className="py-2.5 px-3.5 font-bold">Type</th>
-                      <th className="py-2.5 px-3.5 font-bold text-right">Cours</th>
-                      <th className="py-2.5 px-3.5 font-bold text-right">Ciblés</th>
-                      <th className="py-2.5 px-3.5 font-bold text-right">Terminés</th>
-                      <th className="py-2.5 px-3.5 font-bold text-right">Taux</th>
+                    <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee]">
+                      <th className="py-2.5 px-3.5 font-bold uppercase text-[10px]">Type</th>
+                      <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] text-right">
+                        Cours
+                      </th>
+                      <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] text-right">
+                        Ciblés
+                      </th>
+                      <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] text-right">
+                        Terminés
+                      </th>
+                      <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] text-right">
+                        Taux
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
                     {visibilityRows.length === 0 ? (
                       <tr>
-                        <td colSpan={5} className="py-6 text-center text-[#6f7d81]">
+                        <td colSpan={5} className="py-6 text-center text-[#71818a]">
                           Aucun cours disponible.
                         </td>
                       </tr>
@@ -662,9 +1084,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       visibilityRows.map((row) => (
                         <tr
                           key={row.mode}
-                          className="border-b border-[#edf3f4] last:border-0"
+                          className="border-b border-[#f0f3f4] last:border-0"
                         >
-                          <td className="py-2.5 px-3.5 font-semibold text-[#243238]">
+                          <td className="py-2.5 px-3.5 font-semibold text-[#172b36]">
                             {row.label}
                           </td>
                           <td className="py-2.5 px-3.5 text-right font-mono-tabular">
@@ -676,7 +1098,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <td className="py-2.5 px-3.5 text-right font-mono-tabular">
                             {row.completed}
                           </td>
-                          <td className="py-2.5 px-3.5 text-right font-mono-tabular font-bold text-[#096475]">
+                          <td className="py-2.5 px-3.5 text-right font-mono-tabular font-bold text-[#087c78]">
                             {row.rate != null ? `${row.rate}%` : '—'}
                           </td>
                         </tr>
@@ -687,51 +1109,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
           </div>
-
-          {/* Progression par cours */}
-          <div className="bg-white border border-[#dce7e9] rounded-xl p-6 space-y-4">
-            <h2 className="text-base font-bold text-[#096475]">
-              Complétion par formation
-            </h2>
-            {courses.length === 0 ? (
-              <p className="text-sm text-[#6f7d81]">Aucun cours enregistré.</p>
-            ) : (
-              <div className="space-y-3">
-                {courses.slice(0, 12).map((c) => {
-                  const targeted = groups
-                    .filter((g) => g.coursId === c.id)
-                    .reduce((s, g) => s + g.participants.length, 0);
-                  const completed = progressList.filter(
-                    (p) => p.course_id === c.id && p.completed
-                  ).length;
-                  const pct =
-                    targeted > 0
-                      ? Math.min(100, Math.round((completed / targeted) * 100))
-                      : completed > 0
-                      ? 100
-                      : 0;
-                  return (
-                    <div key={c.id} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-[#243238] truncate pr-4">
-                          {c.title}
-                        </span>
-                        <span className="font-mono-tabular text-[#5d6c71] shrink-0">
-                          {completed} terminé(s) · {pct}%
-                        </span>
-                      </div>
-                      <div className="h-2 rounded-full bg-[#edf3f4] overflow-hidden">
-                        <div
-                          className="h-full bg-[#00afa9] rounded-full transition-all"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
         </div>
       )}
 
@@ -740,33 +1117,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="text-2xl font-black tracking-tight text-[#096475]">
+              <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
+                {t.workspace}
+              </p>
+              <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
                 Gestion des cours
               </h1>
-              <p className="text-sm text-[#66757a] mt-0.5">
+              <p className="text-xs text-[#71818a] mt-0.5">
                 Créez un cours manuellement ou importez directement un module HTML autonome.
               </p>
             </div>
             <button
               type="button"
               onClick={onAddCourse}
-              className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
               <span>Ajouter un cours</span>
             </button>
           </div>
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl p-4 flex flex-wrap items-center gap-2.5">
+          <div className="connecteo-panel p-4 flex flex-wrap items-center gap-2.5">
             <select
               value={filterTheme}
               onChange={(e) => setFilterTheme(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Toutes les thématiques</option>
-              {uniqueThemes.map((t) => (
-                <option key={t} value={t}>
-                  {t}
+              {uniqueThemes.map((th) => (
+                <option key={th} value={th}>
+                  {th}
                 </option>
               ))}
             </select>
@@ -774,12 +1154,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={filterTitle}
               onChange={(e) => setFilterTitle(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white max-w-[200px]"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white max-w-[200px]"
             >
               <option value="">Tous les titres</option>
-              {uniqueTitles.map((t) => (
-                <option key={t} value={t}>
-                  {t}
+              {uniqueTitles.map((tt) => (
+                <option key={tt} value={tt}>
+                  {tt}
                 </option>
               ))}
             </select>
@@ -787,7 +1167,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={filterNiveau}
               onChange={(e) => setFilterNiveau(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Tous les niveaux</option>
               {[1, 2, 3, 4].map((n) => (
@@ -800,7 +1180,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={filterDuree}
               onChange={(e) => setFilterDuree(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Toutes les durées</option>
               {uniqueDurees.map((d) => (
@@ -813,7 +1193,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={filterType}
               onChange={(e) => setFilterType(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Tous les types</option>
               <option value="obligatoire">Obligatoire</option>
@@ -823,7 +1203,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={filterSession}
               onChange={(e) => setFilterSession(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Toutes les sessions</option>
               <option value="with">Avec session(s)</option>
@@ -840,21 +1220,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 setFilterType('');
                 setFilterSession('');
               }}
-              className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#dff2f0] text-xs font-bold text-[#096475] cursor-pointer"
+              className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-xs font-bold text-[#087c78] cursor-pointer"
             >
               Réinitialiser
             </button>
 
-            <span className="ml-auto text-xs font-bold text-[#096475] tabular-nums">
+            <span className="ml-auto text-xs font-bold text-[#087c78] tabular-nums">
               {filteredCourses.length} / {courses.length} cours
             </span>
           </div>
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl overflow-hidden">
+          <div className="connecteo-panel overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
+                  <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
                     <th className="py-3 px-4 font-bold">Thématique</th>
                     <th className="py-3 px-4 font-bold">Titre &amp; statut</th>
                     <th className="py-3 px-4 font-bold">Format</th>
@@ -869,7 +1249,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <tbody>
                   {filteredCourses.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-10 text-center text-[#6f7d81]">
+                      <td colSpan={9} className="py-10 text-center text-[#71818a]">
                         Aucun cours trouvé. Cliquez sur &laquo; Ajouter un cours &raquo; pour commencer.
                       </td>
                     </tr>
@@ -884,14 +1264,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       return (
                         <tr
                           key={course.id}
-                          className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                          className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
                         >
                           <td className="py-3 px-4 font-medium text-[#5d6c71]">
                             {course.theme}
                           </td>
                           <td className="py-3 px-4">
-                            <div className="font-bold text-[#243238]">{course.title}</div>
-                            <div className="text-[11px] text-[#6f7d81]">
+                            <div className="font-bold text-[#172b36]">{course.title}</div>
+                            <div className="text-[11px] text-[#71818a]">
                               {course.status === 'published'
                                 ? 'Publié'
                                 : course.status === 'editing'
@@ -920,7 +1300,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               {sessionCount}
                             </button>
                           </td>
-                          <td className="py-3 px-4 text-center font-mono-tabular font-bold text-[#096475]">
+                          <td className="py-3 px-4 text-center font-mono-tabular font-bold text-[#087c78]">
                             {completedCount}
                           </td>
                           <td className="py-3 px-4 text-right">
@@ -929,7 +1309,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 type="button"
                                 onClick={() => onPreviewCourse(course)}
                                 title="Aperçu du cours"
-                                className="h-8 px-2.5 rounded-md border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#096475] font-semibold flex items-center gap-1 cursor-pointer"
+                                className="h-8 px-2.5 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#172b36] font-semibold flex items-center gap-1 cursor-pointer"
                               >
                                 <Eye className="w-3.5 h-3.5" />
                                 <span>Aperçu</span>
@@ -938,7 +1318,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 type="button"
                                 onClick={() => onEditCourse(course)}
                                 title="Modifier"
-                                className="h-8 px-2.5 rounded-md bg-[#00afa9] hover:bg-[#096475] text-white font-semibold flex items-center gap-1 cursor-pointer"
+                                className="h-8 px-2.5 rounded-md bg-[#00afa9] hover:bg-[#087d7a] text-white font-semibold flex items-center gap-1 cursor-pointer"
                               >
                                 <Pencil className="w-3.5 h-3.5" />
                                 <span>Modifier</span>
@@ -947,7 +1327,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 type="button"
                                 onClick={() => onAssignCourse(course)}
                                 title="Affecter"
-                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#dff2f0] text-[#096475] font-semibold flex items-center gap-1 cursor-pointer"
+                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d6f2ee] text-[#087c78] font-semibold flex items-center gap-1 cursor-pointer"
                               >
                                 <Users className="w-3.5 h-3.5" />
                                 <span>Affecter</span>
@@ -992,11 +1372,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="text-2xl font-black tracking-tight text-[#096475]">
+              <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
+                {t.workspace}
+              </p>
+              <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
                 Gestion des utilisateurs
               </h1>
-              <p className="text-sm text-[#66757a] mt-0.5">
-                Créez vos collaborateurs individuellement ou importez un fichier CSV.
+              <p className="text-xs text-[#71818a] mt-0.5">
+                Créez vos collaborateurs individuellement, importez un CSV ou survolez/cliquez pour consulter leurs formations assignées.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1013,7 +1396,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setEditingUser(null);
                   setUserModalOpen(true);
                 }}
-                className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
               >
                 <UserPlus className="w-4 h-4" />
                 <span>Ajouter un utilisateur</span>
@@ -1021,7 +1404,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={handleDownloadUsersTemplateCsv}
-                className="h-10 px-3.5 rounded-lg border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#096475] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="h-9 px-3.5 rounded-lg border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#172b36] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <FileDown className="w-4 h-4" />
                 <span>Modèle CSV</span>
@@ -1029,7 +1412,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => csvInputRef.current?.click()}
-                className="h-10 px-3.5 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#dff2f0] text-[#096475] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                className="h-9 px-3.5 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
               >
                 <Upload className="w-4 h-4" />
                 <span>Importer CSV</span>
@@ -1041,7 +1424,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     await onDeleteAllProfiles();
                     setConfirmDeleteAllUsers(false);
                   }}
-                  className="h-10 px-4 rounded-lg bg-[#c0392b] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                  className="h-9 px-3.5 rounded-lg bg-[#c0392b] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
                 >
                   Confirmer la suppression totale
                 </button>
@@ -1049,7 +1432,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmDeleteAllUsers(true)}
-                  className="h-10 px-4 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
+                  className="h-9 px-3.5 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
                 >
                   Tout supprimer
                 </button>
@@ -1059,34 +1442,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {importStatus && (
             <div
-              className={`p-3.5 rounded-lg border text-sm font-semibold ${
+              className={`p-3.5 rounded-lg border text-xs font-semibold ${
                 importStatus.type === 'success'
-                  ? 'bg-[#edf8f7] border-[#bce5e2] text-[#096475]'
+                  ? 'bg-[#e7f7ef] border-[#bce5d0] text-[#26845c]'
                   : importStatus.type === 'error'
                   ? 'bg-[#fdf2f2] border-[#f5c6cb] text-[#c0392b]'
-                  : 'bg-[#fff9eb] border-[#f6dfa8] text-[#8a5a00]'
+                  : 'bg-[#fffaf0] border-[#f1dfb6] text-[#866c35]'
               }`}
             >
               {importStatus.text}
             </div>
           )}
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl p-4 flex flex-wrap items-center gap-3">
+          <div className="connecteo-panel p-4 flex flex-wrap items-center gap-3">
             <div className="relative flex-1 min-w-[220px]">
-              <Search className="w-4 h-4 text-[#748186] absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-4 h-4 text-[#71818a] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={profileSearch}
                 onChange={(e) => setProfileSearch(e.target.value)}
                 placeholder="Rechercher un nom, identifiant, matricule..."
-                className="w-full h-9 pl-9 pr-3 rounded-lg border border-[#dce7e9] text-xs focus:outline-none focus:border-[#00afa9]"
+                className="w-full h-9 pl-9 pr-3 rounded-lg border border-[#e5ecee] text-xs focus:outline-none focus:border-[#00afa9]"
               />
             </div>
 
             <select
               value={profileBu}
               onChange={(e) => setProfileBu(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Toutes les BU</option>
               {uniqueBus.map((b) => (
@@ -1099,7 +1482,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={profileRole}
               onChange={(e) => setProfileRole(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Tous les rôles</option>
               <option value="admin">Admin</option>
@@ -1114,21 +1497,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 setProfileBu('');
                 setProfileRole('');
               }}
-              className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] text-xs font-bold text-[#096475] cursor-pointer whitespace-nowrap"
+              className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] text-xs font-bold text-[#087c78] cursor-pointer whitespace-nowrap"
             >
               Réinitialiser
             </button>
 
-            <span className="ml-auto text-xs font-bold text-[#096475] tabular-nums">
+            <span className="ml-auto text-xs font-bold text-[#087c78] tabular-nums">
               {filteredProfiles.length} / {profiles.length} utilisateur(s)
             </span>
           </div>
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl overflow-visible">
+          <div className="connecteo-panel overflow-visible">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
+                  <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
                     <th className="py-3 px-4 font-bold">Nom complet</th>
                     <th className="py-3 px-4 font-bold">Identifiant</th>
                     <th className="py-3 px-4 font-bold">Matricule</th>
@@ -1141,7 +1524,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <tbody>
                   {filteredProfiles.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-10 text-center text-[#6f7d81]">
+                      <td colSpan={7} className="py-10 text-center text-[#71818a]">
                         Aucun utilisateur trouvé.
                       </td>
                     </tr>
@@ -1154,10 +1537,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       return (
                         <tr
                           key={p.id}
-                          className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                          className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
                         >
-                          <td className="py-3 px-4 font-bold text-[#243238]">
-                            {p.full_name || p.username || '—'}
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-2.5">
+                              <span className="w-7 h-7 rounded-full bg-[#e9f2f3] text-[#536d77] text-[10px] font-bold flex items-center justify-center shrink-0">
+                                {getInitials(p.full_name || p.username)}
+                              </span>
+                              <span className="font-bold text-[#172b36]">
+                                {p.full_name || p.username || '—'}
+                              </span>
+                            </div>
                           </td>
                           <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
                             {p.username || '—'}
@@ -1180,7 +1570,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <button
                                 type="button"
                                 onClick={() => setInspectedProfileId(p.id)}
-                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#00afa9] hover:text-white text-[#096475] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
+                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap tabular-nums"
                               >
                                 <Eye className="w-3.5 h-3.5" />
                                 <span>
@@ -1190,12 +1580,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </button>
 
                               {isHovered && (
-                                <div className="hidden md:block absolute left-0 bottom-full mb-2 w-80 bg-white border border-[#dce7e9] rounded-xl shadow-xl p-3.5 z-40 pointer-events-none">
-                                  <p className="text-xs font-black text-[#096475] pb-2 border-b border-[#edf3f4] truncate">
+                                <div className="hidden md:block absolute left-0 bottom-full mb-2 w-80 bg-white border border-[#e5ecee] rounded-xl shadow-xl p-3.5 z-40 pointer-events-none">
+                                  <p className="text-xs font-extrabold text-[#172b36] pb-2 border-b border-[#eef3f4] truncate">
                                     Formations · {p.full_name || p.username}
                                   </p>
                                   {assignedItems.length === 0 ? (
-                                    <p className="text-[11px] text-[#6f7d81] pt-2">
+                                    <p className="text-[11px] text-[#71818a] pt-2">
                                       Aucune formation assignée ou obligatoire.
                                     </p>
                                   ) : (
@@ -1206,18 +1596,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           className="flex items-start justify-between gap-2 text-[11px]"
                                         >
                                           <div className="min-w-0">
-                                            <p className="font-semibold text-[#243238] truncate">
+                                            <p className="font-semibold text-[#172b36] truncate">
                                               {item.courseTitle}
                                             </p>
-                                            <p className="text-[#6f7d81] truncate">
+                                            <p className="text-[#71818a] truncate">
                                               {item.groupName || item.sourceLabel}
                                             </p>
                                           </div>
                                           <span
                                             className={`font-bold shrink-0 ${
                                               item.completed
-                                                ? 'text-[#16a34a]'
-                                                : 'text-[#d97706]'
+                                                ? 'text-[#26845c]'
+                                                : 'text-[#bc7545]'
                                             }`}
                                           >
                                             {item.completed ? 'Terminé' : 'En attente'}
@@ -1225,13 +1615,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         </li>
                                       ))}
                                       {assignedItems.length > 5 && (
-                                        <li className="text-[11px] text-[#096475] font-semibold pt-1">
+                                        <li className="text-[11px] text-[#087c78] font-semibold pt-1">
                                           + {assignedItems.length - 5} autre(s) formation(s)…
                                         </li>
                                       )}
                                     </ul>
                                   )}
-                                  <p className="text-[10px] text-[#748186] mt-2 pt-1.5 border-t border-[#edf3f4]">
+                                  <p className="text-[10px] text-[#71818a] mt-2 pt-1.5 border-t border-[#eef3f4]">
                                     Cliquez pour ouvrir la fiche détaillée
                                   </p>
                                 </div>
@@ -1247,7 +1637,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   setUserModalOpen(true);
                                 }}
                                 title="Modifier"
-                                className="h-8 px-2.5 rounded-md border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#096475] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                className="h-8 px-2.5 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#172b36] font-semibold inline-flex items-center gap-1 cursor-pointer"
                               >
                                 <Pencil className="w-3.5 h-3.5" />
                                 <span>Modifier</span>
@@ -1278,17 +1668,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="text-2xl font-black tracking-tight text-[#096475]">
+              <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
+                {t.workspace}
+              </p>
+              <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
                 Résultats des formations
               </h1>
-              <p className="text-sm text-[#66757a] mt-0.5">
+              <p className="text-xs text-[#71818a] mt-0.5">
                 Suivez les complétions par cours ou par groupe assigné et exportez vos rapports CSV.
               </p>
             </div>
             <button
               type="button"
               onClick={handleExportResultsCsv}
-              className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
               <span>
@@ -1299,14 +1692,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
           </div>
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl p-4 flex flex-wrap items-center gap-3">
+          <div className="connecteo-panel p-4 flex flex-wrap items-center gap-3">
             <select
               value={filterResultCourseId}
               onChange={(e) => {
                 setFilterResultCourseId(e.target.value);
                 setFilterResultGroupName('');
               }}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white min-w-[210px]"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white min-w-[210px]"
             >
               <option value="">Tous les cours</option>
               {courses.map((c) => (
@@ -1319,7 +1712,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={filterResultGroupName}
               onChange={(e) => setFilterResultGroupName(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white min-w-[190px]"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white min-w-[190px]"
             >
               <option value="">Tous les groupes assignés</option>
               {availableResultGroups.map((gName) => (
@@ -1332,7 +1725,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={filterResultStatus}
               onChange={(e) => setFilterResultStatus(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Tous les statuts</option>
               <option value="completed">Terminé</option>
@@ -1343,7 +1736,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <select
               value={filterResultBu}
               onChange={(e) => setFilterResultBu(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#dce7e9] text-xs bg-white"
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Toutes les BU</option>
               {uniqueBus.map((b) => (
@@ -1365,7 +1758,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setFilterResultStatus('');
                   setFilterResultBu('');
                 }}
-                className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] text-xs font-bold text-[#096475] cursor-pointer whitespace-nowrap"
+                className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] text-xs font-bold text-[#087c78] cursor-pointer whitespace-nowrap"
               >
                 Réinitialiser
               </button>
@@ -1373,39 +1766,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
-              <p className="text-xs font-semibold text-[#6f7d81]">
+            <div className="connecteo-panel p-4">
+              <p className="text-xs font-semibold text-[#71818a]">
                 {filterResultGroupName ? 'Effectif du groupe' : 'Total lignes'}
               </p>
-              <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
+              <p className="font-display text-2xl font-extrabold text-[#172b36] mt-1 tabular-nums">
                 {filteredResults.length}
               </p>
             </div>
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
-              <p className="text-xs font-semibold text-[#6f7d81]">Cours terminés</p>
-              <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
+            <div className="connecteo-panel p-4">
+              <p className="text-xs font-semibold text-[#71818a]">Cours terminés</p>
+              <p className="font-display text-2xl font-extrabold text-[#172b36] mt-1 tabular-nums">
                 {filteredResults.filter((r) => r.status === 'completed').length}
               </p>
             </div>
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
-              <p className="text-xs font-semibold text-[#6f7d81]">Score moyen</p>
-              <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
+            <div className="connecteo-panel p-4">
+              <p className="text-xs font-semibold text-[#71818a]">Score moyen</p>
+              <p className="font-display text-2xl font-extrabold text-[#172b36] mt-1 tabular-nums">
                 {avgResultScore != null ? `${avgResultScore}%` : '—'}
               </p>
             </div>
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-4">
-              <p className="text-xs font-semibold text-[#6f7d81]">Apprenants uniques</p>
-              <p className="text-2xl font-black text-[#096475] mt-1 tabular-nums">
+            <div className="connecteo-panel p-4">
+              <p className="text-xs font-semibold text-[#71818a]">Apprenants uniques</p>
+              <p className="font-display text-2xl font-extrabold text-[#172b36] mt-1 tabular-nums">
                 {new Set(filteredResults.map((r) => r.userId)).size}
               </p>
             </div>
           </div>
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl overflow-hidden">
+          <div className="connecteo-panel overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
+                  <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
                     <th className="py-3 px-4 font-bold">Apprenant</th>
                     <th className="py-3 px-4 font-bold">Cours</th>
                     <th className="py-3 px-4 font-bold">Groupe assigné</th>
@@ -1417,7 +1810,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <tbody>
                   {filteredResults.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-10 text-center text-[#6f7d81]">
+                      <td colSpan={6} className="py-10 text-center text-[#71818a]">
                         Aucun résultat enregistré pour ces filtres.
                       </td>
                     </tr>
@@ -1425,31 +1818,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     filteredResults.map((r) => (
                       <tr
                         key={r.key}
-                        className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                        className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
                       >
                         <td className="py-3 px-4">
-                          <div className="font-semibold text-[#243238]">
-                            {r.learnerName}
-                          </div>
-                          {(r.bu || r.matricule) && (
-                            <div className="text-[11px] text-[#6f7d81]">
-                              {[r.bu, r.matricule].filter(Boolean).join(' · ')}
+                          <div className="flex items-center gap-2.5">
+                            <span className="w-7 h-7 rounded-full bg-[#e9f2f3] text-[#536d77] text-[10px] font-bold flex items-center justify-center shrink-0">
+                              {getInitials(r.learnerName)}
+                            </span>
+                            <div>
+                              <div className="font-semibold text-[#172b36]">
+                                {r.learnerName}
+                              </div>
+                              {(r.bu || r.matricule) && (
+                                <div className="text-[11px] text-[#71818a]">
+                                  {[r.bu, r.matricule].filter(Boolean).join(' · ')}
+                                </div>
+                              )}
                             </div>
-                          )}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-[#5d6c71]">{r.courseTitle}</td>
                         <td className="py-3 px-4 text-[#5d6c71]">
                           {r.groupName || '—'}
                         </td>
-                        <td className="py-3 px-4 font-semibold">
+                        <td className="py-3 px-4">
                           <span
-                            className={
+                            className={`inline-block px-2 py-1 rounded-[5px] text-[10px] font-bold ${
                               r.status === 'completed'
-                                ? 'text-[#16a34a]'
+                                ? 'bg-[#e7f7ef] text-[#26845c]'
                                 : r.status === 'inprogress'
-                                ? 'text-[#d97706]'
-                                : 'text-[#6f7d81]'
-                            }
+                                ? 'bg-[#eaf1ff] text-[#5576bd]'
+                                : 'bg-[#fff0e8] text-[#bc7545]'
+                            }`}
                           >
                             {r.status === 'completed'
                               ? 'Terminé'
@@ -1458,7 +1858,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               : 'Non commencé'}
                           </span>
                         </td>
-                        <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#243238]">
+                        <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#172b36]">
                           {r.score != null ? `${r.score}%` : '—'}
                         </td>
                         <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">

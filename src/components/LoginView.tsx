@@ -27,6 +27,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [forgotInfo, setForgotInfo] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,12 +52,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
         if (!authError && authData.user) {
           const metaRole =
             authData.user.user_metadata?.role === 'admin' ? 'admin' : 'apprenant';
-          const metaName =
-            String(
-              authData.user.user_metadata?.full_name ||
-                authData.user.email?.split('@')[0] ||
-                u
-            );
+          const metaName = String(
+            authData.user.user_metadata?.full_name ||
+              authData.user.email?.split('@')[0] ||
+              u
+          );
           onLogin({ username: u, name: metaName, role: metaRole });
           return;
         }
@@ -154,76 +154,132 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-[#f4f7f8] px-4 py-10">
-      <div className="w-full max-w-[440px] bg-white border border-[#dce7e9] rounded-2xl p-8 sm:p-10 shadow-sm">
-        <div className="flex flex-col items-center text-center mb-8">
+    <div className="min-h-screen flex flex-col lg:flex-row bg-[#f6f9fa]">
+      {/* Colonne gauche : Visuel & Culture Connecteo */}
+      <div
+        className="hidden lg:flex lg:flex-1 relative overflow-hidden bg-cover bg-center p-14 flex-col justify-center"
+        style={{
+          backgroundImage:
+            "url('https://images.unsplash.com/photo-1522071820081-009f0129c71c?q=80&w=2070&auto=format&fit=crop')",
+        }}
+      >
+        <div
+          className="absolute inset-0 z-[1]"
+          style={{
+            background:
+              'linear-gradient(135deg, rgba(0, 175, 169, 0.85), rgba(8, 125, 122, 0.9))',
+          }}
+        />
+
+        <div className="relative z-[2] max-w-[500px] text-white">
           <img
             src="/logo.svg"
             alt="Connecteo"
-            className="h-20 w-auto object-contain mb-4"
+            className="block max-h-[60px] w-auto object-contain mb-9"
             referrerPolicy="no-referrer"
           />
-          <h1 className="text-2xl font-black tracking-tight text-[#096475]">
-            Plateforme de formation
+
+          <h1 className="font-display text-[32px] font-extrabold tracking-[-1px] leading-[1.2] mb-4">
+            Chaque expérience est unique.
           </h1>
-          <p className="text-sm text-[#66757a] mt-1.5">
-            Connectez-vous pour accéder à votre espace de gestion ou d’apprentissage.
+          <p className="text-base text-white/90 font-medium leading-[1.6]">
+            La culture client au cœur de l&apos;excellence opérationnelle.
           </p>
         </div>
+      </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-5">
-          <div>
-            <label
-              htmlFor="login-username"
-              className="block text-sm font-bold text-[#243238] mb-1.5"
-            >
-              Identifiant ou e-mail
-            </label>
-            <input
-              id="login-username"
-              type="text"
-              required
-              autoComplete="username"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="Votre identifiant"
-              className="w-full h-11 px-3.5 rounded-lg border border-[#d6e2e4] bg-[#fbfdfd] text-[#243238] text-sm focus:outline-none focus:border-[#00afa9] focus:ring-3 focus:ring-[#00afa9]/15 transition-colors"
+      {/* Colonne droite : Formulaire de connexion */}
+      <div className="flex-1 flex items-center justify-center p-6 sm:p-10 bg-white">
+        <div className="w-full max-w-[390px]">
+          <div className="lg:hidden flex items-center gap-3 mb-8">
+            <img
+              src="/logo.svg"
+              alt="Connecteo"
+              className="h-10 w-auto object-contain"
+              referrerPolicy="no-referrer"
             />
+            <span className="text-xs font-semibold tracking-wider text-[#808284]">
+              LEARNING
+            </span>
           </div>
 
-          <div>
-            <label
-              htmlFor="login-password"
-              className="block text-sm font-bold text-[#243238] mb-1.5"
+          <h2 className="font-display text-[26px] font-extrabold text-[#172b36] tracking-tight">
+            Connexion
+          </h2>
+          <p className="text-[13px] text-[#71818a] mt-1.5 mb-7">
+            Accédez à votre espace de formation Connecteo Learning.
+          </p>
+
+          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+            <div>
+              <label
+                htmlFor="login-username"
+                className="block text-[11px] font-bold uppercase tracking-wider text-[#71818a] mb-1.5"
+              >
+                Identifiant ou e-mail
+              </label>
+              <input
+                id="login-username"
+                type="text"
+                required
+                autoComplete="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="votre.identifiant"
+                className="w-full h-11 px-3.5 rounded-lg border border-[#e5ecee] bg-[#f6f9fa] text-[#172b36] text-[13px] focus:outline-none focus:border-[#00afa9] focus:bg-white focus:ring-3 focus:ring-[#00afa9]/15 transition-all"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="login-password"
+                className="block text-[11px] font-bold uppercase tracking-wider text-[#718186] mb-1.5"
+              >
+                Mot de passe
+              </label>
+              <input
+                id="login-password"
+                type="password"
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full h-11 px-3.5 rounded-lg border border-[#e5ecee] bg-[#f6f9fa] text-[#172b36] text-[13px] focus:outline-none focus:border-[#00afa9] focus:bg-white focus:ring-3 focus:ring-[#00afa9]/15 transition-all"
+              />
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setForgotInfo((v) => !v)}
+                className="text-xs font-bold text-[#087d7a] hover:underline cursor-pointer"
+              >
+                Mot de passe oublié ?
+              </button>
+            </div>
+
+            {forgotInfo && (
+              <div className="p-3 rounded-lg border border-[#cce1e1] bg-[#e7f7f5] text-[11px] text-[#087d7a] leading-relaxed">
+                Contactez un administrateur Connecteo Formation pour réinitialiser votre mot de passe ou utilisez votre matricule collaborateur lors de la première connexion.
+              </div>
+            )}
+
+            {error && (
+              <p className="text-xs font-semibold text-[#c0392b]" role="alert">
+                {error}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full h-11 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-60 text-white font-bold text-sm shadow-sm transition-colors cursor-pointer"
             >
-              Mot de passe
-            </label>
-            <input
-              id="login-password"
-              type="password"
-              required
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Votre mot de passe"
-              className="w-full h-11 px-3.5 rounded-lg border border-[#d6e2e4] bg-[#fbfdfd] text-[#243238] text-sm focus:outline-none focus:border-[#00afa9] focus:ring-3 focus:ring-[#00afa9]/15 transition-colors"
-            />
-          </div>
-
-          {error && (
-            <p className="text-sm font-semibold text-[#c0392b]" role="alert">
-              {error}
-            </p>
-          )}
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full h-11 rounded-lg bg-[#00afa9] hover:bg-[#096475] disabled:opacity-60 text-white font-bold text-sm transition-colors cursor-pointer"
-          >
-            {submitting ? 'Connexion...' : 'Se connecter'}
-          </button>
-        </form>
+              {submitting ? 'Connexion...' : 'Se connecter'}
+            </button>
+          </form>
+        </div>
       </div>
     </div>
   );

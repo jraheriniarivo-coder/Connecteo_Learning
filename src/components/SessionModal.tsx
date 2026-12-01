@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { X, ChevronRight, Download, ArrowLeft } from 'lucide-react';
+import { X, ChevronRight, Download, ArrowLeft, UserMinus } from 'lucide-react';
 import type { Course, EnrollmentGroup, Profile, ProgressRecord } from '../types';
 import { exportCourseGroupCsv } from '../lib/exportCsv';
+import { supabaseClient } from '../lib/supabase';
 
 interface SessionModalProps {
   course: Course | null;
@@ -9,6 +10,7 @@ interface SessionModalProps {
   profiles: Profile[];
   progressList: ProgressRecord[];
   onClose: () => void;
+  onUpdated?: () => Promise<void>;
 }
 
 export const SessionModal: React.FC<SessionModalProps> = ({
@@ -17,28 +19,57 @@ export const SessionModal: React.FC<SessionModalProps> = ({
   profiles,
   progressList,
   onClose,
+  onUpdated,
 }) => {
-  const [selectedGroup, setSelectedGroup] = useState<EnrollmentGroup | null>(null);
+  const [selectedGroupName, setSelectedGroupName] = useState<string | null>(null);
+  const [removingUserId, setRemovingUserId] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    setSelectedGroup(null);
+    setSelectedGroupName(null);
+    setRemovingUserId(null);
+    setActionMsg(null);
   }, [course?.id]);
 
   if (!course) return null;
 
   const courseGroups = groups.filter((g) => g.coursId === course.id);
+  const selectedGroup = selectedGroupName
+    ? courseGroups.find((g) => g.nom === selectedGroupName) || null
+    : null;
+
+  const handleRemoveParticipant = async (userId: string) => {
+    if (!selectedGroup) return;
+    setRemovingUserId(userId);
+    setActionMsg(null);
+    const { error } = await supabaseClient
+      .from('enrollments')
+      .delete()
+      .eq('course_id', course.id)
+      .eq('groupe', selectedGroup.nom)
+      .eq('user_id', userId);
+    setRemovingUserId(null);
+
+    if (error) {
+      setActionMsg(`Impossible de retirer le participant : ${error.message}`);
+      return;
+    }
+    if (onUpdated) {
+      await onUpdated();
+    }
+  };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0d272c]/50 backdrop-blur-[3px] p-4">
-      <div className="w-full max-w-2xl max-h-[85vh] bg-white rounded-2xl border border-[#dce7e9] shadow-2xl flex flex-col overflow-hidden">
-        <div className="px-6 py-4 border-b border-[#e5eeee] flex items-center justify-between bg-[#f8fbfb] gap-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172b36]/50 backdrop-blur-[3px] p-4">
+      <div className="w-full max-w-2xl max-h-[85vh] bg-white rounded-2xl border border-[#e5ecee] shadow-2xl flex flex-col overflow-hidden">
+        <div className="px-6 py-4 border-b border-[#e5ecee] flex items-center justify-between bg-[#f6f9fa] gap-4">
           <div className="min-w-0">
-            <h3 className="text-base font-bold text-[#096475] truncate">
+            <h3 className="text-base font-bold text-[#172b36] truncate">
               {selectedGroup
                 ? `Groupe : ${selectedGroup.nom}`
                 : `Sessions · ${course.title}`}
             </h3>
-            <p className="text-xs text-[#6f7d81] tabular-nums">
+            <p className="text-xs text-[#71818a] tabular-nums mt-0.5">
               {selectedGroup
                 ? `${selectedGroup.participants.length} participant(s)`
                 : `${courseGroups.length} session(s) enregistrée(s)`}
@@ -56,7 +87,7 @@ export const SessionModal: React.FC<SessionModalProps> = ({
                     progressList,
                   })
                 }
-                className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#dff2f0] text-[#096475] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d6f2ee] text-[#087c78] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Exporter ce groupe</span>
@@ -66,7 +97,7 @@ export const SessionModal: React.FC<SessionModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Fermer"
-              className="h-9 w-9 rounded-lg border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#46575c] flex items-center justify-center cursor-pointer"
+              className="h-9 w-9 rounded-lg border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#46575c] flex items-center justify-center cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -74,34 +105,51 @@ export const SessionModal: React.FC<SessionModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-6">
+          {actionMsg && (
+            <div className="mb-4 p-3 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] text-xs font-semibold text-[#c0392b]">
+              {actionMsg}
+            </div>
+          )}
+
           {selectedGroup ? (
             <div className="space-y-4">
-              <div className="text-xs text-[#5d6c71] flex flex-wrap gap-4 pb-3 border-b border-[#edf3f4]">
+              <div className="text-xs text-[#5d6c71] flex flex-wrap gap-4 pb-3 border-b border-[#eef3f4]">
                 <span>
-                  <strong className="text-[#243238]">Cours :</strong> {course.title}
+                  <strong className="text-[#172b36]">Cours :</strong> {course.title}
                 </span>
                 <span className="tabular-nums">
-                  <strong className="text-[#243238]">Période :</strong>{' '}
+                  <strong className="text-[#172b36]">Période :</strong>{' '}
                   {selectedGroup.dateDebut} → {selectedGroup.dateFin}
                 </span>
               </div>
 
               {selectedGroup.participants.length === 0 ? (
-                <p className="text-sm text-[#6f7d81] py-6 text-center">
+                <p className="text-sm text-[#71818a] py-6 text-center">
                   Aucun participant rattaché.
                 </p>
               ) : (
-                <div className="border border-[#e4ecee] rounded-xl overflow-hidden">
+                <div className="border border-[#e5ecee] rounded-xl overflow-hidden">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
-                        <th className="py-2.5 px-3.5 font-bold">Collaborateur</th>
-                        <th className="py-2.5 px-3.5 font-bold">BU / Fonction</th>
-                        <th className="py-2.5 px-3.5 font-bold">Statut</th>
-                        <th className="py-2.5 px-3.5 font-bold text-right">Score</th>
+                      <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee]">
+                        <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] tracking-wider">
+                          Collaborateur
+                        </th>
+                        <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] tracking-wider">
+                          BU / Fonction
+                        </th>
+                        <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] tracking-wider">
+                          Statut
+                        </th>
+                        <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] tracking-wider text-right">
+                          Score
+                        </th>
+                        <th className="py-2.5 px-3.5 font-bold uppercase text-[10px] tracking-wider text-right">
+                          Action
+                        </th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#edf3f4]">
+                    <tbody className="divide-y divide-[#eef3f4]">
                       {selectedGroup.participants.map((p, idx) => {
                         const prof = profiles.find(
                           (pr) => pr.id === p.user_id || pr.username === p.user_id
@@ -115,23 +163,39 @@ export const SessionModal: React.FC<SessionModalProps> = ({
                         const done = Boolean(prog?.completed);
                         return (
                           <tr key={`${p.user_id}-${idx}`} className="bg-white">
-                            <td className="py-2.5 px-3.5 font-semibold text-[#243238]">
+                            <td className="py-2.5 px-3.5 font-semibold text-[#172b36]">
                               {prof?.full_name || p.nom || prof?.username || p.user_id}
                             </td>
-                            <td className="py-2.5 px-3.5 text-[#6f7d81]">
+                            <td className="py-2.5 px-3.5 text-[#71818a]">
                               {[prof?.bu || p.bu, prof?.fonction || p.fonction]
                                 .filter(Boolean)
                                 .join(' · ') || '—'}
                             </td>
                             <td className="py-2.5 px-3.5 font-semibold">
                               <span
-                                className={done ? 'text-[#16a34a]' : 'text-[#d97706]'}
+                                className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold ${
+                                  done
+                                    ? 'bg-[#e7f7ef] text-[#26845c]'
+                                    : 'bg-[#fff0e8] text-[#bc7545]'
+                                }`}
                               >
                                 {done ? 'Terminé' : 'Non commencé'}
                               </span>
                             </td>
-                            <td className="py-2.5 px-3.5 text-right font-mono-tabular font-semibold text-[#243238]">
+                            <td className="py-2.5 px-3.5 text-right font-mono-tabular font-semibold text-[#172b36]">
                               {prog?.score != null ? `${prog.score}%` : '—'}
+                            </td>
+                            <td className="py-2.5 px-3.5 text-right">
+                              <button
+                                type="button"
+                                disabled={removingUserId === p.user_id}
+                                onClick={() => void handleRemoveParticipant(p.user_id)}
+                                title="Retirer ce participant du groupe"
+                                className="h-7 px-2 rounded-md border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                              >
+                                <UserMinus className="w-3 h-3" />
+                                <span>Retirer</span>
+                              </button>
                             </td>
                           </tr>
                         );
@@ -143,15 +207,15 @@ export const SessionModal: React.FC<SessionModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => setSelectedGroup(null)}
-                className="text-xs font-bold text-[#096475] hover:underline inline-flex items-center gap-1.5 cursor-pointer"
+                onClick={() => setSelectedGroupName(null)}
+                className="text-xs font-bold text-[#087d7a] hover:underline inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>Retour aux sessions</span>
               </button>
             </div>
           ) : courseGroups.length === 0 ? (
-            <p className="text-sm text-[#6f7d81] py-8 text-center">
+            <p className="text-sm text-[#71818a] py-8 text-center">
               Aucune session affectée pour ce cours.
             </p>
           ) : (
@@ -173,15 +237,15 @@ export const SessionModal: React.FC<SessionModalProps> = ({
                 return (
                   <div
                     key={`${g.id}-${g.nom}`}
-                    className="p-4 rounded-xl border border-[#dce7e9] bg-[#fbfdfd] hover:border-[#00afa9] transition-colors flex flex-wrap items-center justify-between gap-3"
+                    className="p-4 rounded-xl border border-[#e5ecee] bg-[#fbfdfd] hover:border-[#00afa9] transition-colors flex flex-wrap items-center justify-between gap-3"
                   >
                     <button
                       type="button"
-                      onClick={() => setSelectedGroup(g)}
+                      onClick={() => setSelectedGroupName(g.nom)}
                       className="text-left flex-1 min-w-[200px] cursor-pointer"
                     >
-                      <p className="text-sm font-bold text-[#096475]">{g.nom}</p>
-                      <p className="text-xs text-[#6f7d81] mt-1 tabular-nums">
+                      <p className="text-sm font-bold text-[#172b36]">{g.nom}</p>
+                      <p className="text-xs text-[#71818a] mt-1 tabular-nums">
                         {g.dateDebut} → {g.dateFin} · {g.participants.length} participant(s) ·{' '}
                         {doneInGroup} terminé(s)
                       </p>
@@ -198,16 +262,16 @@ export const SessionModal: React.FC<SessionModalProps> = ({
                             progressList,
                           })
                         }
-                        className="h-8 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#00afa9] hover:text-white text-[#096475] text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                        className="h-8 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>Exporter CSV</span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => setSelectedGroup(g)}
+                        onClick={() => setSelectedGroupName(g.nom)}
                         aria-label={`Voir le groupe ${g.nom}`}
-                        className="h-8 w-8 rounded-lg border border-[#dce7e9] bg-white hover:bg-[#f4f7f8] text-[#46575c] flex items-center justify-center cursor-pointer"
+                        className="h-8 w-8 rounded-lg border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#46575c] flex items-center justify-center cursor-pointer"
                       >
                         <ChevronRight className="w-4 h-4" />
                       </button>
@@ -219,11 +283,11 @@ export const SessionModal: React.FC<SessionModalProps> = ({
           )}
         </div>
 
-        <div className="px-6 py-3.5 border-t border-[#e5eeee] bg-[#f8fbfb] flex justify-end">
+        <div className="px-6 py-3.5 border-t border-[#e5ecee] bg-[#f6f9fa] flex justify-end">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold cursor-pointer"
+            className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold cursor-pointer"
           >
             Fermer
           </button>
@@ -232,4 +296,3 @@ export const SessionModal: React.FC<SessionModalProps> = ({
     </div>
   );
 };
-

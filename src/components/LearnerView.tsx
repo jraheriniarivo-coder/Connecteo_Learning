@@ -13,19 +13,25 @@ import {
   Trophy,
   Star,
   Zap,
+  GraduationCap,
+  ArrowRight,
 } from 'lucide-react';
 import type { Course, ProgressRecord, UserSession } from '../types';
 import { downloadCourseCertificatePng } from '../lib/certificate';
+import { ActivityChart } from './ActivityChart';
+import { APP_STRINGS, parseDurationHours, type AppLanguage } from '../lib/i18n';
 
 export type LearnerTab = 'dashboard' | 'catalogue' | 'mes-formations';
 
 interface LearnerViewProps {
   activeTab: LearnerTab;
+  lang: AppLanguage;
   user: UserSession;
   courses: Course[];
   userEnrollments: number[];
   userPendingRequests: number[];
   learnerProgress: ProgressRecord[];
+  onNavigateTab: (tab: LearnerTab) => void;
   onLaunchCourse: (course: Course) => void;
   onRequestEnrollment: (courseId: number, reason: string) => Promise<{ error?: string }>;
 }
@@ -39,16 +45,26 @@ const THEMES = [
   'Soft skills',
 ];
 
+const COURSE_ART_STYLES = [
+  'bg-gradient-to-br from-[#d8f5ef] to-[#8adbd0] text-[#087d78]',
+  'bg-gradient-to-br from-[#e6eeff] to-[#b9caff] text-[#526eb2]',
+  'bg-gradient-to-br from-[#fff0d9] to-[#f5cc91] text-[#a96c2d]',
+];
+
 export const LearnerView: React.FC<LearnerViewProps> = ({
   activeTab,
+  lang,
   user,
   courses,
   userEnrollments,
   userPendingRequests,
   learnerProgress,
+  onNavigateTab,
   onLaunchCourse,
   onRequestEnrollment,
 }) => {
+  const t = APP_STRINGS[lang];
+
   const [currentTheme, setCurrentTheme] = useState('Toutes');
   const [catalogueSearch, setCatalogueSearch] = useState('');
   const [formationsSearch, setFormationsSearch] = useState('');
@@ -94,13 +110,13 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     [myCourses]
   );
 
-  const globalPct = useMemo(
-    () =>
-      myCourses.length > 0
-        ? Math.round((myCompletedCount / myCourses.length) * 100)
-        : 0,
-    [myCourses.length, myCompletedCount]
-  );
+  const validatedHours = useMemo(() => {
+    const sum = completedCourses.reduce(
+      (acc, c) => acc + parseDurationHours(c.duree),
+      0
+    );
+    return Math.round(sum * 10) / 10;
+  }, [completedCourses]);
 
   const scoredProgress = useMemo(
     () => learnerProgress.filter((p) => p.completed && typeof p.score === 'number'),
@@ -127,7 +143,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   };
 
   const themeStats = useMemo(() => {
-    return THEMES.filter((t) => t !== 'Toutes').map((theme) => {
+    return THEMES.filter((th) => th !== 'Toutes').map((theme) => {
       const tc = myCourses.filter((c) => c.theme === theme);
       const done = tc.filter((c) => c.progress === 100).length;
       const pct = tc.length > 0 ? Math.round((done / tc.length) * 100) : 0;
@@ -204,8 +220,8 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   // Catalogue filtered
   const themeCounts = useMemo(() => {
     const counts: Record<string, number> = { Toutes: visibleCataloguePool.length };
-    THEMES.filter((t) => t !== 'Toutes').forEach((t) => {
-      counts[t] = visibleCataloguePool.filter((c) => c.theme === t).length;
+    THEMES.filter((th) => th !== 'Toutes').forEach((th) => {
+      counts[th] = visibleCataloguePool.filter((c) => c.theme === th).length;
     });
     return counts;
   }, [visibleCataloguePool]);
@@ -266,169 +282,331 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* TABLEAU DE BORD APPRENANT */}
       {activeTab === 'dashboard' && (
-        <div className="space-y-6">
-          <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="text-2xl font-black tracking-tight text-[#096475]">
-                Tableau de bord · {user.name}
+              <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1.5">
+                {t.dashboard}
+              </p>
+              <h1 className="font-display text-[26px] font-extrabold tracking-tight text-[#172b36] leading-tight">
+                {t.greetingPrefix} {user.name}{' '}
+                <span className="text-[#00afa9] text-xl" aria-hidden="true">
+                  ✳
+                </span>
               </h1>
-              <p className="text-sm text-[#66757a] mt-1">
-                Suivez votre progression, vos badges de compétences et vos résultats certifiés.
-              </p>
+              <p className="text-xs text-[#71818a] mt-1.5">{t.welcomeLearnerSub}</p>
             </div>
-            <div className="text-xs font-semibold text-[#5d6c71] tabular-nums">
-              {unlockedBadgesCount} / {badges.length} badges débloqués ·{' '}
-              {avgScore != null ? `Score moyen ${avgScore}%` : 'Aucune évaluation notée'}
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onNavigateTab('mes-formations')}
+                className="h-9 px-3.5 rounded-lg border border-[#dce6e8] bg-white hover:bg-[#f6f9fa] text-[#53666f] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
+              >
+                {t.myCourses}
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('catalogue')}
+                className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap"
+              >
+                <Compass className="w-3.5 h-3.5" />
+                <span>{t.exploreCatalog}</span>
+              </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Niveau actuel</p>
-              <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {niveau}
-              </p>
-              <p className="text-xs text-[#748186] mt-1">{niveauLabels[niveau]}</p>
-            </div>
+          {/* 4 KPI Cards avec pastilles iconiques teintées */}
+          <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <article className="connecteo-panel p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#64777f]">
+                <span>Niveau &amp; Points</span>
+                <span className="w-8 h-8 rounded-[9px] bg-[#e7f7f5] text-[#069a93] flex items-center justify-center">
+                  <Trophy className="w-4 h-4" />
+                </span>
+              </div>
+              <div className="font-display text-[28px] font-extrabold tracking-tight text-[#172b36] my-2.5 tabular-nums">
+                Niv. {niveau}
+              </div>
+              <div className="text-[11px] text-[#71818a] tabular-nums">
+                <span className="font-bold text-[#078b76]">{points} pts</span> ·{' '}
+                {niveauLabels[niveau]}
+              </div>
+            </article>
 
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Points acquis</p>
-              <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {points}
-              </p>
-              <p className="text-xs text-[#748186] mt-1 tabular-nums">
-                Prochain palier : {(Math.floor(points / 300) + 1) * 300} pts
-              </p>
-            </div>
+            <article className="connecteo-panel p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#64777f]">
+                <span>Mes parcours</span>
+                <span className="w-8 h-8 rounded-[9px] bg-[#eaf1ff] text-[#5179c6] flex items-center justify-center">
+                  <GraduationCap className="w-4 h-4" />
+                </span>
+              </div>
+              <div className="font-display text-[28px] font-extrabold tracking-tight text-[#172b36] my-2.5 tabular-nums">
+                {myCompletedCount}
+                <span className="text-base ml-1 font-bold text-[#71818a]">
+                  / {myCourses.length}
+                </span>
+              </div>
+              <div className="text-[11px] text-[#71818a] tabular-nums">
+                {Math.max(0, myCourses.length - myCompletedCount)} formation(s) restante(s)
+              </div>
+            </article>
 
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Mes parcours</p>
-              <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {myCompletedCount} / {myCourses.length}
-              </p>
-              <p className="text-xs text-[#748186] mt-1 tabular-nums">
-                {Math.max(0, myCourses.length - myCompletedCount)} à compléter
-              </p>
-            </div>
+            <article className="connecteo-panel p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#64777f]">
+                <span>{t.avgScore}</span>
+                <span className="w-8 h-8 rounded-[9px] bg-[#f0eaff] text-[#8563c4] flex items-center justify-center">
+                  <Award className="w-4 h-4" />
+                </span>
+              </div>
+              <div className="font-display text-[28px] font-extrabold tracking-tight text-[#172b36] my-2.5 tabular-nums">
+                {avgScore != null ? (
+                  <>
+                    {avgScore}
+                    <span className="text-base ml-0.5 font-bold text-[#71818a]">%</span>
+                  </>
+                ) : (
+                  '—'
+                )}
+              </div>
+              <div className="text-[11px] text-[#71818a] tabular-nums">
+                {unlockedBadgesCount}/{badges.length} badge(s) débloqué(s)
+              </div>
+            </article>
 
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-5">
-              <p className="text-xs font-semibold text-[#6f7d81]">Score moyen</p>
-              <p className="text-3xl font-black text-[#096475] mt-1.5 tabular-nums">
-                {avgScore != null ? `${avgScore}%` : '—'}
-              </p>
-              <p className="text-xs text-[#748186] mt-1 tabular-nums">
+            <article className="connecteo-panel p-4">
+              <div className="flex items-center justify-between text-xs font-semibold text-[#64777f]">
+                <span>{t.hoursLearned}</span>
+                <span className="w-8 h-8 rounded-[9px] bg-[#fff2e4] text-[#d28b3e] flex items-center justify-center">
+                  <Clock className="w-4 h-4" />
+                </span>
+              </div>
+              <div className="font-display text-[28px] font-extrabold tracking-tight text-[#172b36] my-2.5 tabular-nums">
+                {validatedHours}
+                <span className="text-base ml-1 font-bold text-[#71818a]">h</span>
+              </div>
+              <div className="text-[11px] text-[#71818a] tabular-nums">
                 {completedCount} formation(s) validée(s)
-              </p>
-            </div>
-          </div>
+              </div>
+            </article>
+          </section>
 
-          <div className="bg-white border border-[#dce7e9] rounded-xl p-5 flex flex-wrap items-center gap-4">
-            <span className="text-sm font-bold text-[#243238] min-w-[160px]">
-              Progression sur mes parcours
-            </span>
-            <div className="flex-1 h-2.5 bg-[#edf3f4] rounded-full overflow-hidden min-w-[180px]">
-              <div
-                className="h-full bg-[#00afa9] rounded-full transition-all"
-                style={{ width: `${globalPct}%` }}
+          {/* Activité d'apprentissage + Avancement par thématique */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+            <div className="xl:col-span-7">
+              <ActivityChart
+                progressList={learnerProgress}
+                targetDenominator={Math.max(1, myCourses.length)}
+                lang={lang}
               />
             </div>
-            <span className="text-sm font-black text-[#096475] tabular-nums w-12 text-right">
-              {globalPct}%
-            </span>
-          </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Avancement par thématique */}
-            <div className="lg:col-span-5 bg-white border border-[#dce7e9] rounded-xl p-6 space-y-4">
-              <h2 className="text-base font-bold text-[#096475]">
-                Avancement par thématique
-              </h2>
-              <div className="space-y-3.5">
+            <section className="xl:col-span-5 connecteo-panel p-5 flex flex-col justify-between">
+              <div className="flex items-start justify-between gap-3 mb-4">
+                <div>
+                  <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                    Avancement par thématique
+                  </h2>
+                  <p className="text-xs text-[#71818a] mt-1">
+                    Progression sur vos parcours affectés et obligatoires
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('mes-formations')}
+                  className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  {t.seeAll}
+                </button>
+              </div>
+
+              <div className="space-y-4">
                 {themeStats.map((st) => (
-                  <div key={st.theme} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-[#243238]">{st.theme}</span>
-                      <span className="font-mono-tabular text-[#5d6c71]">
+                  <div key={st.theme}>
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#172b36] mb-1.5">
+                      <span>{st.theme}</span>
+                      <span className="font-mono-tabular text-[11px] font-bold text-[#087c78]">
                         {st.done}/{st.total} · {st.pct}%
                       </span>
                     </div>
-                    <div className="h-2 bg-[#edf3f4] rounded-full overflow-hidden">
+                    <div className="h-1.5 bg-[#edf2f3] rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-[#096475] rounded-full transition-all"
+                        className="h-full bg-[#00afa9] rounded-full transition-all"
                         style={{ width: `${st.pct}%` }}
                       />
                     </div>
                   </div>
                 ))}
               </div>
+            </section>
+          </div>
+
+          {/* Cours à suivre (Cartes avec anneaux concentriques) */}
+          <section className="connecteo-panel p-5">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                  Cours à suivre
+                </h2>
+                <p className="text-xs text-[#71818a] mt-1">
+                  Reprenez ou démarrez rapidement vos formations prioritaires
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('catalogue')}
+                className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
+              >
+                {t.viewCatalog}
+              </button>
             </div>
 
-            {/* Badges & Gamification */}
-            <div className="lg:col-span-7 bg-white border border-[#dce7e9] rounded-xl p-6 space-y-4">
-              <div className="flex items-center justify-between gap-4">
-                <h2 className="text-base font-bold text-[#096475]">
-                  Badges et distinctions
-                </h2>
-                <span className="text-xs font-bold text-[#5d6c71] tabular-nums">
-                  {unlockedBadgesCount} / {badges.length} obtenu(s)
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {badges.map((b) => {
-                  const Icon = b.Icon;
+            {myCourses.length === 0 ? (
+              <p className="text-xs text-[#71818a] py-6 text-center">
+                Aucune formation assignée pour le moment. Consultez le catalogue pour demander une inscription.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {myCourses.slice(0, 3).map((course, idx) => {
+                  const pct = course.progress || 0;
+                  const artClass = COURSE_ART_STYLES[idx % COURSE_ART_STYLES.length];
                   return (
-                    <div
-                      key={b.id}
-                      className={`p-3.5 rounded-lg border flex items-start gap-3 transition-colors ${
-                        b.unlocked
-                          ? 'bg-[#f4fbfa] border-[#9fd8d5]'
-                          : 'bg-[#fafcfd] border-[#e8eff1] opacity-70'
-                      }`}
+                    <article
+                      key={course.id}
+                      className="border border-[#e5ecee] rounded-xl overflow-hidden bg-white hover:border-[#00afa9] transition-colors flex flex-col"
                     >
                       <div
-                        className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
-                          b.unlocked
-                            ? 'bg-[#00afa9] text-white'
-                            : 'bg-[#e6eef0] text-[#748186]'
-                        }`}
+                        className={`course-art-header h-24 px-4 flex items-center justify-center ${artClass}`}
                       >
-                        <Icon className="w-4 h-4" />
+                        <span className="absolute top-2.5 left-2.5 px-2 py-1 rounded bg-white/85 text-[10px] font-bold text-[#172b36] z-10">
+                          {course.visibility_mode === 'mandatory' ? 'Obligatoire' : course.theme}
+                        </span>
+                        <span className="relative z-10 font-display text-2xl font-extrabold tracking-tight">
+                          Niv. {course.niveau}
+                        </span>
                       </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="text-xs font-bold text-[#243238] truncate">
-                            {b.title}
-                          </p>
-                          <span
-                            className={`text-[11px] font-mono-tabular font-bold shrink-0 ${
-                              b.unlocked ? 'text-[#096475]' : 'text-[#748186]'
-                            }`}
-                          >
-                            {b.progressText}
-                          </span>
+
+                      <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                        <div>
+                          <h3 className="font-display text-[13px] font-bold text-[#172b36] leading-snug line-clamp-2 min-h-[36px]">
+                            {course.title}
+                          </h3>
+                          <div className="flex items-center justify-between text-[11px] text-[#71818a] mt-1.5">
+                            <span>{course.theme}</span>
+                            <span className="tabular-nums">{course.duree}</span>
+                          </div>
                         </div>
-                        <p className="text-[11px] text-[#5d6c71] mt-0.5 leading-snug">
-                          {b.desc}
-                        </p>
+
+                        <div>
+                          <div className="flex items-center justify-between text-[11px] text-[#71818a] mb-1.5 tabular-nums">
+                            <span>{pct === 100 ? 'Terminé' : pct > 0 ? 'En cours' : 'À démarrer'}</span>
+                            <strong className="text-[#172b36]">{pct}%</strong>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-[#edf2f3] overflow-hidden">
+                            <div
+                              className="h-full bg-[#00afa9] rounded-full transition-all"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => onLaunchCourse(course)}
+                            className="mt-3 w-full h-8 rounded-md border border-[#dfe9e9] bg-white hover:bg-[#effaf8] text-[#087f7a] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                          >
+                            <span>
+                              {pct === 100
+                                ? 'Revoir le cours'
+                                : pct > 0
+                                ? 'Continuer'
+                                : 'Commencer'}
+                            </span>
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    </article>
                   );
                 })}
               </div>
+            )}
+          </section>
+
+          {/* Badges & Gamification */}
+          <section className="connecteo-panel p-5 space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                  Badges et distinctions
+                </h2>
+                <p className="text-xs text-[#71818a] mt-0.5">
+                  Débloquez vos jalons en validant vos parcours et évaluations
+                </p>
+              </div>
+              <span className="text-xs font-bold text-[#087c78] tabular-nums">
+                {unlockedBadgesCount} / {badges.length} obtenu(s)
+              </span>
             </div>
-          </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {badges.map((b) => {
+                const Icon = b.Icon;
+                return (
+                  <div
+                    key={b.id}
+                    className={`p-3.5 rounded-xl border flex items-start gap-3 transition-colors ${
+                      b.unlocked
+                        ? 'bg-[#e8f8f6] border-[#b7e4e0]'
+                        : 'bg-[#fbfdfd] border-[#e5ecee] opacity-75'
+                    }`}
+                  >
+                    <div
+                      className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                        b.unlocked
+                          ? 'bg-[#00afa9] text-white'
+                          : 'bg-[#edf2f3] text-[#71818a]'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-[#172b36] truncate">
+                          {b.title}
+                        </p>
+                        <span
+                          className={`text-[11px] font-mono-tabular font-bold shrink-0 ${
+                            b.unlocked ? 'text-[#087c78]' : 'text-[#71818a]'
+                          }`}
+                        >
+                          {b.progressText}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#71818a] mt-0.5 leading-snug">
+                        {b.desc}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
 
           {/* Mes résultats & certificats */}
-          <div className="bg-white border border-[#dce7e9] rounded-xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#edf3f4] flex items-center justify-between gap-4">
-              <h2 className="text-base font-bold text-[#096475]">
-                Historique de mes résultats
-              </h2>
-              <span className="text-xs text-[#6f7d81] tabular-nums">
+          <section className="connecteo-panel overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#e5ecee] flex items-center justify-between gap-4">
+              <div>
+                <h2 className="text-[15px] font-bold text-[#172b36]">
+                  Historique de mes résultats
+                </h2>
+                <p className="text-xs text-[#71818a] mt-0.5">
+                  Téléchargez vos certificats nominatifs dès validation
+                </p>
+              </div>
+              <span className="text-xs font-semibold text-[#71818a] tabular-nums">
                 {learnerProgress.length} résultat(s)
               </span>
             </div>
@@ -436,7 +614,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
+                  <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
                     <th className="py-3 px-4 font-bold">Formation</th>
                     <th className="py-3 px-4 font-bold">Thématique</th>
                     <th className="py-3 px-4 font-bold">Statut</th>
@@ -448,7 +626,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 <tbody>
                   {learnerProgress.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-8 text-center text-[#6f7d81]">
+                      <td colSpan={6} className="py-8 text-center text-[#71818a]">
                         Aucun résultat enregistré pour le moment. Terminez un module pour débloquer votre certificat.
                       </td>
                     </tr>
@@ -458,24 +636,26 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       return (
                         <tr
                           key={`${rec.course_id}-${idx}`}
-                          className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                          className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
                         >
-                          <td className="py-3 px-4 font-bold text-[#243238]">
+                          <td className="py-3 px-4 font-bold text-[#172b36]">
                             {course?.title || `Formation #${rec.course_id}`}
                           </td>
                           <td className="py-3 px-4 text-[#5d6c71]">
                             {course?.theme || '—'}
                           </td>
-                          <td className="py-3 px-4 font-semibold">
+                          <td className="py-3 px-4">
                             <span
-                              className={
-                                rec.completed ? 'text-[#16a34a]' : 'text-[#d97706]'
-                              }
+                              className={`inline-block px-2 py-0.5 rounded-[5px] text-[10px] font-bold ${
+                                rec.completed
+                                  ? 'bg-[#e7f7ef] text-[#26845c]'
+                                  : 'bg-[#eaf1ff] text-[#5576bd]'
+                              }`}
                             >
                               {rec.completed ? 'Validée' : 'En cours'}
                             </span>
                           </td>
-                          <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#243238]">
+                          <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#172b36]">
                             {rec.score != null ? `${rec.score}%` : '—'}
                           </td>
                           <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
@@ -496,7 +676,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                                     completedAt: rec.completed_at || undefined,
                                   })
                                 }
-                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#00afa9] hover:text-white text-[#096475] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
                               >
                                 <Award className="w-3.5 h-3.5" />
                                 <span>Certificat</span>
@@ -512,39 +692,39 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 </tbody>
               </table>
             </div>
-          </div>
+          </section>
         </div>
       )}
 
       {/* CATALOGUE */}
       {activeTab === 'catalogue' && (
         <div className="flex flex-col lg:flex-row gap-6 items-start">
-          <aside className="w-full lg:w-64 shrink-0 bg-white border border-[#dce7e9] rounded-xl p-4 lg:sticky lg:top-24">
-            <h3 className="text-sm font-bold text-[#096475] pb-3 mb-3 border-b border-[#edf3f4]">
+          <aside className="w-full lg:w-64 shrink-0 connecteo-panel p-4 lg:sticky lg:top-24">
+            <h3 className="text-sm font-bold text-[#172b36] pb-3 mb-3 border-b border-[#eef3f4]">
               Thématiques
             </h3>
             <ul className="flex flex-wrap lg:flex-col gap-1.5">
-              {THEMES.map((t) => {
-                const active = currentTheme === t;
-                const count = themeCounts[t] ?? 0;
+              {THEMES.map((th) => {
+                const active = currentTheme === th;
+                const count = themeCounts[th] ?? 0;
                 return (
-                  <li key={t} className="lg:w-full">
+                  <li key={th} className="lg:w-full">
                     <button
                       type="button"
                       onClick={() => {
-                        setCurrentTheme(t);
+                        setCurrentTheme(th);
                         setSelectedCourseId(null);
                       }}
                       className={`w-full text-left px-3 py-2.5 rounded-lg text-xs font-bold transition-colors cursor-pointer flex items-center justify-between gap-3 whitespace-nowrap ${
                         active
-                          ? 'bg-[#00afa9] text-white'
-                          : 'text-[#46575c] hover:bg-[#edf7f6] hover:text-[#096475]'
+                          ? 'bg-[#e8f8f6] text-[#087c78]'
+                          : 'text-[#64767e] hover:bg-[#f5f9f9] hover:text-[#172b36]'
                       }`}
                     >
-                      <span>{t === 'Toutes' ? 'Toutes les thématiques' : t}</span>
+                      <span>{th === 'Toutes' ? 'Toutes les thématiques' : th}</span>
                       <span
                         className={`font-mono-tabular text-[11px] ${
-                          active ? 'text-white/90' : 'text-[#748186]'
+                          active ? 'text-[#087c78]' : 'text-[#71818a]'
                         }`}
                       >
                         {count}
@@ -559,7 +739,10 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
           <div className="flex-1 min-w-0 w-full space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h1 className="text-2xl font-black tracking-tight text-[#096475]">
+                <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
+                  {t.workspace}
+                </p>
+                <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
                   {selectedCourse
                     ? selectedCourse.title
                     : currentTheme === 'Toutes'
@@ -567,7 +750,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                     : currentTheme}
                 </h1>
                 {!selectedCourse && (
-                  <p className="text-xs text-[#66757a] mt-0.5 tabular-nums">
+                  <p className="text-xs text-[#71818a] mt-0.5 tabular-nums">
                     {catalogueCourses.length} formation(s) disponible(s)
                   </p>
                 )}
@@ -575,7 +758,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
 
               {!selectedCourse && (
                 <div className="relative w-full sm:w-72">
-                  <Search className="w-4 h-4 text-[#748186] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <Search className="w-4 h-4 text-[#71818a] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     value={catalogueSearch}
@@ -584,29 +767,29 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       setSelectedCourseId(null);
                     }}
                     placeholder="Rechercher un cours..."
-                    className="w-full h-10 pl-9 pr-3 rounded-lg border border-[#dce7e9] bg-white text-sm focus:outline-none focus:border-[#00afa9]"
+                    className="w-full h-10 pl-9 pr-3 rounded-lg border border-[#e5ecee] bg-white text-sm focus:outline-none focus:border-[#00afa9]"
                   />
                 </div>
               )}
             </div>
 
             {selectedCourse ? (
-              <div className="bg-white border border-[#dce7e9] rounded-xl p-6 sm:p-8 space-y-5">
+              <div className="connecteo-panel p-6 sm:p-8 space-y-5">
                 <button
                   type="button"
                   onClick={() => setSelectedCourseId(null)}
-                  className="text-xs font-bold text-[#096475] hover:underline flex items-center gap-1.5 cursor-pointer"
+                  className="text-xs font-bold text-[#087c78] hover:underline flex items-center gap-1.5 cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   <span>Retour au catalogue</span>
                 </button>
 
                 <div>
-                  <p className="text-xs font-semibold text-[#6f7d81]">
+                  <p className="text-xs font-semibold text-[#71818a]">
                     {selectedCourse.theme} · Niveau {selectedCourse.niveau} · {selectedCourse.duree}
                     {selectedCourse.html_content ? ' · Module interactif' : ''}
                   </p>
-                  <h2 className="text-xl font-black text-[#096475] mt-1">
+                  <h2 className="font-display text-xl font-extrabold text-[#172b36] mt-1">
                     {selectedCourse.title}
                   </h2>
                   <p className="text-sm text-[#46575c] mt-2 leading-relaxed">
@@ -615,8 +798,8 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 </div>
 
                 {selectedCourse.syllabus && selectedCourse.syllabus.length > 0 && (
-                  <div className="pt-3 border-t border-[#edf3f4]">
-                    <h3 className="text-sm font-bold text-[#243238] mb-2">Syllabus</h3>
+                  <div className="pt-3 border-t border-[#eef3f4]">
+                    <h3 className="text-sm font-bold text-[#172b36] mb-2">Syllabus</h3>
                     <ul className="list-disc pl-5 text-sm text-[#46575c] space-y-1">
                       {selectedCourse.syllabus.map((pt, idx) => (
                         <li key={idx}>{pt}</li>
@@ -641,7 +824,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onLaunchCourse(selectedCourse)}
-                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-4 h-4" />
                             <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
@@ -668,7 +851,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onLaunchCourse(selectedCourse)}
-                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-4 h-4" />
                             <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
@@ -695,7 +878,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                             setRequestReason('');
                             setRequestMsg('');
                           }}
-                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Send className="w-4 h-4" />
                           <span>Demander l&apos;inscription</span>
@@ -708,7 +891,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         <button
                           type="button"
                           onClick={() => onLaunchCourse(selectedCourse)}
-                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Play className="w-4 h-4" />
                           <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
@@ -738,7 +921,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           score: selectedCourse.score ?? 100,
                         })
                       }
-                      className="h-10 px-4 rounded-lg border border-[#dce7e9] bg-[#edf7f6] hover:bg-[#dff2f0] text-[#096475] text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                      className="h-10 px-4 rounded-lg border border-[#e5ecee] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                     >
                       <Award className="w-4 h-4" />
                       <span>Télécharger mon certificat</span>
@@ -753,11 +936,11 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                   return (
                     <div
                       key={lvl}
-                      className="bg-white border border-[#dce7e9] rounded-xl p-3.5 space-y-3"
+                      className="connecteo-panel p-3.5 space-y-3"
                     >
-                      <div className="flex items-center justify-between bg-[#edf7f6] rounded-lg py-2 px-3">
-                        <h4 className="text-xs font-black text-[#096475]">Niveau {lvl}</h4>
-                        <span className="text-[11px] font-mono-tabular font-bold text-[#096475]">
+                      <div className="flex items-center justify-between bg-[#e8f8f6] rounded-lg py-2 px-3">
+                        <h4 className="text-xs font-extrabold text-[#087c78]">Niveau {lvl}</h4>
+                        <span className="text-[11px] font-mono-tabular font-bold text-[#087c78]">
                           {list.length}
                         </span>
                       </div>
@@ -774,17 +957,17 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                                 key={c.id}
                                 type="button"
                                 onClick={() => setSelectedCourseId(c.id)}
-                                className="w-full text-left p-3 rounded-lg border border-[#e5eeee] bg-[#fbfdfd] hover:border-[#00afa9] transition-colors cursor-pointer space-y-1.5"
+                                className="w-full text-left p-3 rounded-lg border border-[#e5ecee] bg-[#fbfdfd] hover:border-[#00afa9] transition-colors cursor-pointer space-y-1.5"
                               >
                                 {currentTheme === 'Toutes' && (
-                                  <p className="text-[11px] font-semibold text-[#096475]">
+                                  <p className="text-[11px] font-semibold text-[#087c78]">
                                     {c.theme}
                                   </p>
                                 )}
-                                <p className="text-sm font-bold text-[#243238] leading-snug">
+                                <p className="text-sm font-bold text-[#172b36] leading-snug">
                                   {c.title}
                                 </p>
-                                <p className="text-xs text-[#6f7d81] tabular-nums">
+                                <p className="text-xs text-[#71818a] tabular-nums">
                                   {c.duree}
                                   {c.progress === 100
                                     ? ' · Terminé'
@@ -815,15 +998,18 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="text-2xl font-black tracking-tight text-[#096475]">
+              <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
+                {t.workspace}
+              </p>
+              <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
                 Mes formations
               </h1>
-              <p className="text-sm text-[#66757a] mt-0.5">
+              <p className="text-xs text-[#71818a] mt-0.5">
                 Modules obligatoires et formations qui vous ont été affectées ou validées.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
-              <div className="flex items-center gap-1 p-1 bg-white border border-[#dce7e9] rounded-lg">
+              <div className="flex items-center gap-1 p-1 bg-white border border-[#e5ecee] rounded-lg">
                 {(
                   [
                     { id: 'all', label: 'Toutes' },
@@ -837,8 +1023,8 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                     onClick={() => setFormationsFilter(item.id)}
                     className={`px-3 py-1.5 text-xs font-bold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                       formationsFilter === item.id
-                        ? 'bg-[#00afa9] text-white'
-                        : 'text-[#5d6c71] hover:text-[#096475]'
+                        ? 'bg-[#e8f8f6] text-[#087c78]'
+                        : 'text-[#64767e] hover:text-[#172b36]'
                     }`}
                   >
                     {item.label}
@@ -846,61 +1032,59 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 ))}
               </div>
               <div className="relative flex-1 sm:w-64">
-                <Search className="w-4 h-4 text-[#748186] absolute left-3 top-1/2 -translate-y-1/2" />
+                <Search className="w-4 h-4 text-[#71818a] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={formationsSearch}
                   onChange={(e) => setFormationsSearch(e.target.value)}
                   placeholder="Rechercher..."
-                  className="w-full h-10 pl-9 pr-3 rounded-lg border border-[#dce7e9] bg-white text-sm focus:outline-none focus:border-[#00afa9]"
+                  className="w-full h-10 pl-9 pr-3 rounded-lg border border-[#e5ecee] bg-white text-sm focus:outline-none focus:border-[#00afa9]"
                 />
               </div>
             </div>
           </div>
 
           {filteredMyCourses.length === 0 ? (
-            <div className="bg-white border border-[#dce7e9] rounded-xl p-10 text-center text-sm text-[#6f7d81]">
+            <div className="connecteo-panel p-10 text-center text-sm text-[#71818a]">
               Aucune formation trouvée pour ce filtre. Consultez le catalogue pour demander une inscription.
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-              {filteredMyCourses.map((course) => {
+              {filteredMyCourses.map((course, idx) => {
                 const pct = course.progress || 0;
                 const deadline = course.deadline ? new Date(course.deadline) : null;
                 const isLate = deadline && deadline < new Date() && pct < 100;
                 const isMandatory = course.visibility_mode === 'mandatory';
+                const artClass = COURSE_ART_STYLES[idx % COURSE_ART_STYLES.length];
 
                 return (
                   <div
                     key={course.id}
-                    className="bg-white border border-[#dce7e9] rounded-xl overflow-hidden flex flex-col"
+                    className="connecteo-panel overflow-hidden flex flex-col hover:border-[#b7e4e0] transition-colors"
                   >
                     <div
-                      className="px-5 py-3.5 text-white font-bold text-xs flex items-center justify-between gap-2"
-                      style={{
-                        background: `linear-gradient(135deg, ${course.color || '#00afa9'}, #096475)`,
-                      }}
+                      className={`course-art-header h-24 px-4 flex items-center justify-center ${artClass}`}
                     >
-                      <span>
-                        {course.theme} · Niveau {course.niveau}
-                      </span>
-                      <span className="opacity-90">
+                      <span className="absolute top-2.5 left-2.5 px-2 py-1 rounded bg-white/85 text-[10px] font-bold text-[#172b36] z-10">
                         {isMandatory ? 'Obligatoire' : 'Affecté'}
+                      </span>
+                      <span className="relative z-10 font-display text-xl font-extrabold tracking-tight">
+                        {course.theme} · Niv. {course.niveau}
                       </span>
                     </div>
 
                     <div className="p-5 flex-1 flex flex-col gap-3">
-                      <h3 className="text-base font-bold text-[#243238]">
+                      <h3 className="font-display text-base font-bold text-[#172b36]">
                         {course.title}
                       </h3>
-                      <p className="text-xs text-[#5d6c71] flex-1 leading-relaxed">
+                      <p className="text-xs text-[#71818a] flex-1 leading-relaxed">
                         {course.description}
                       </p>
 
                       {deadline && (
                         <p
                           className={`text-xs font-bold ${
-                            isLate ? 'text-[#c0392b]' : 'text-[#096475]'
+                            isLate ? 'text-[#bc7545]' : 'text-[#087c78]'
                           }`}
                         >
                           {isLate ? 'En retard · Échéance : ' : 'À terminer avant le '}
@@ -909,16 +1093,16 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       )}
 
                       <div className="space-y-1.5 pt-1">
-                        <div className="flex items-center justify-between text-xs text-[#5d6c71] tabular-nums">
+                        <div className="flex items-center justify-between text-xs text-[#71818a] tabular-nums">
                           <span>{course.duree}</span>
-                          <span className="font-bold text-[#096475]">
+                          <span className="font-bold text-[#172b36]">
                             {pct}% terminé
                             {course.score != null && pct === 100
                               ? ` · Score ${course.score}%`
                               : ''}
                           </span>
                         </div>
-                        <div className="h-2 bg-[#edf3f4] rounded-full overflow-hidden">
+                        <div className="h-1.5 bg-[#edf2f3] rounded-full overflow-hidden">
                           <div
                             className={`h-full rounded-full ${
                               pct === 100 ? 'bg-[#00afa9]' : 'bg-[#ffa900]'
@@ -932,7 +1116,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         <button
                           type="button"
                           onClick={() => onLaunchCourse(course)}
-                          className="h-10 flex-1 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-sm font-bold cursor-pointer transition-colors whitespace-nowrap"
+                          className="h-9 flex-1 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
                         >
                           {pct === 100
                             ? 'Revoir'
@@ -952,7 +1136,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                               })
                             }
                             title="Télécharger le certificat PNG"
-                            className="h-10 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#096475] hover:text-white text-[#096475] text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                            className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#087d7a] hover:text-white text-[#087c78] text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
                           >
                             <Award className="w-4 h-4" />
                             <span>Certificat</span>
@@ -970,24 +1154,24 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
 
       {/* MODALE DEMANDE D'INSCRIPTION */}
       {requestCourse && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0d272c]/50 backdrop-blur-[3px] p-4">
-          <div className="w-full max-w-lg bg-white rounded-2xl border border-[#dce7e9] shadow-2xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-[#e5eeee] bg-[#f8fbfb] flex items-center justify-between">
-              <h3 className="text-base font-bold text-[#096475]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#172b36]/50 backdrop-blur-[3px] p-4">
+          <div className="w-full max-w-lg bg-white rounded-2xl border border-[#e5ecee] shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#e5ecee] bg-[#f6f9fa] flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#172b36]">
                 Demande d&apos;inscription
               </h3>
               <button
                 type="button"
                 onClick={() => setRequestCourse(null)}
-                className="h-8 w-8 rounded-lg border border-[#dce7e9] bg-white flex items-center justify-center cursor-pointer"
+                className="h-8 w-8 rounded-lg border border-[#e5ecee] bg-white flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-6 space-y-4">
-              <div className="p-3.5 rounded-xl bg-[#f4f9f9] border border-[#dce7e9] text-xs space-y-1">
-                <p className="font-bold text-[#096475] text-sm">{requestCourse.title}</p>
-                <p className="text-[#5d6c71]">
+              <div className="p-3.5 rounded-xl bg-[#f6f9fa] border border-[#e5ecee] text-xs space-y-1">
+                <p className="font-bold text-[#172b36] text-sm">{requestCourse.title}</p>
+                <p className="text-[#71818a]">
                   {requestCourse.theme} · Niveau {requestCourse.niveau} · {requestCourse.duree}
                 </p>
               </div>
@@ -997,7 +1181,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
               )}
 
               <div>
-                <label className="block text-xs font-bold text-[#243238] mb-1.5">
+                <label className="block text-xs font-bold text-[#172b36] mb-1.5">
                   Motif de la demande *
                 </label>
                 <textarea
@@ -1005,15 +1189,15 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                   value={requestReason}
                   onChange={(e) => setRequestReason(e.target.value)}
                   placeholder="Expliquez brièvement votre besoin de formation..."
-                  className="w-full p-3 rounded-lg border border-[#dce7e9] text-sm focus:outline-none focus:border-[#00afa9]"
+                  className="w-full p-3 rounded-lg border border-[#e5ecee] text-sm focus:outline-none focus:border-[#00afa9]"
                 />
               </div>
             </div>
-            <div className="px-6 py-4 border-t border-[#e5eeee] bg-[#f8fbfb] flex justify-end gap-2.5">
+            <div className="px-6 py-4 border-t border-[#e5ecee] bg-[#f6f9fa] flex justify-end gap-2.5">
               <button
                 type="button"
                 onClick={() => setRequestCourse(null)}
-                className="h-9 px-4 rounded-lg border border-[#dce7e9] bg-white text-xs font-bold text-[#46575c] cursor-pointer"
+                className="h-9 px-4 rounded-lg border border-[#e5ecee] bg-white text-xs font-bold text-[#46575c] cursor-pointer"
               >
                 Annuler
               </button>
@@ -1021,7 +1205,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 type="button"
                 disabled={requestSubmitting}
                 onClick={handleSendRequest}
-                className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold cursor-pointer"
+                className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold cursor-pointer"
               >
                 {requestSubmitting ? 'Envoi...' : 'Envoyer la demande'}
               </button>

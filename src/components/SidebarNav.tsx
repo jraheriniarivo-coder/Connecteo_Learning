@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  LayoutDashboard,
+  LayoutGrid,
   BookOpen,
   Users,
   BarChart3,
@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { UserSession } from '../types';
 import type { NavItem } from './TopBar';
+import { APP_STRINGS, getInitials, type AppLanguage } from '../lib/i18n';
 
 interface SidebarNavProps {
   user: UserSession;
@@ -26,14 +27,16 @@ interface SidebarNavProps {
   onLogout: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  lang: AppLanguage;
+  hasDbError?: boolean;
 }
 
 const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
-  global: LayoutDashboard,
+  global: LayoutGrid,
   cours: BookOpen,
   utilisateurs: Users,
   resultats: BarChart3,
-  dashboard: LayoutDashboard,
+  dashboard: LayoutGrid,
   catalogue: Compass,
   'mes-formations': GraduationCap,
 };
@@ -50,11 +53,16 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   onLogout,
   mobileOpen,
   onCloseMobile,
+  lang,
+  hasDbError = false,
 }) => {
+  const t = APP_STRINGS[lang];
+  const initials = getInitials(user.name);
+
   const sidebarBody = (
-    <div className="h-full flex flex-col bg-white border-r border-[#dce7e9]">
+    <div className="h-full flex flex-col bg-white border-r border-[#e5ecee] px-4 pt-6 pb-4">
       {/* Brand header */}
-      <div className="h-16 px-5 border-b border-[#e8eff1] flex items-center justify-between gap-3 shrink-0">
+      <div className="flex items-center justify-between gap-2 px-2 pb-6 shrink-0">
         <a
           href="#top"
           onClick={(e) => {
@@ -62,7 +70,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             if (navItems[0]) onSelectNav(navItems[0].id);
             onCloseMobile();
           }}
-          className="flex items-center gap-3 min-w-0 focus-visible:outline-none"
+          className="flex items-end gap-2 min-w-0 focus-visible:outline-none"
         >
           <img
             src="/logo.svg"
@@ -70,64 +78,61 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             className="h-9 w-auto object-contain shrink-0"
             referrerPolicy="no-referrer"
           />
-          <div className="min-w-0">
-            <p className="text-base font-black tracking-tight text-[#096475] leading-none truncate">
-              Connecteo
-            </p>
-            <p className="text-[11px] font-semibold text-[#6f7d81] mt-1 truncate">
-              {workspaceMode === 'admin' ? 'Administration LMS' : 'Espace Apprenant'}
-            </p>
-          </div>
+          <span className="text-[11px] font-semibold text-[#808284] tracking-wide pb-1 whitespace-nowrap">
+            Learning
+          </span>
         </a>
 
         <button
           type="button"
           onClick={onCloseMobile}
           aria-label="Fermer le menu"
-          className="lg:hidden h-8 w-8 rounded-lg border border-[#dce7e9] text-[#46575c] flex items-center justify-center cursor-pointer"
+          className="lg:hidden h-8 w-8 rounded-lg border border-[#e5ecee] text-[#46575c] flex items-center justify-center cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      {/* Navigation section */}
-      <div className="flex-1 overflow-y-auto px-3.5 py-5 space-y-6">
-        <nav className="space-y-1" aria-label="Navigation principale">
-          <p className="px-3 pb-2 text-[11px] font-bold text-[#748186] tracking-wide">
-            Navigation
+      {/* Navigation */}
+      <div className="flex-1 overflow-y-auto space-y-5">
+        <div>
+          <p className="px-3 pb-3 text-[10px] font-bold tracking-[1.3px] text-[#91a0a6]">
+            {t.workspace}
           </p>
-          {navItems.map((item) => {
-            const active = activeNav === item.id;
-            const Icon = NAV_ICONS[item.id] || LayoutDashboard;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  onSelectNav(item.id);
-                  onCloseMobile();
-                }}
-                className={`w-full h-10 px-3 rounded-lg text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer whitespace-nowrap ${
-                  active
-                    ? 'bg-[#096475] text-white'
-                    : 'text-[#3f5156] hover:bg-[#edf7f6] hover:text-[#096475]'
-                }`}
-              >
-                <Icon
-                  className={`w-4 h-4 shrink-0 ${
-                    active ? 'text-[#7cebe5]' : 'text-[#66757a]'
+          <nav className="grid gap-1" aria-label="Navigation principale">
+            {navItems.map((item) => {
+              const active = activeNav === item.id;
+              const Icon = NAV_ICONS[item.id] || LayoutGrid;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    onSelectNav(item.id);
+                    onCloseMobile();
+                  }}
+                  className={`w-full px-3 py-2.5 rounded-[9px] text-[13px] font-semibold flex items-center gap-3 transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-[#e8f8f6] text-[#087c78]'
+                      : 'text-[#64767e] hover:bg-[#f5f9f9] hover:text-[#172b36]'
                   }`}
-                />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
+                >
+                  <Icon
+                    className={`w-[17px] h-[17px] shrink-0 ${
+                      active ? 'text-[#087c78]' : 'text-[#71818a]'
+                    }`}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
 
         {workspaceMode === 'admin' && onOpenNotifications && (
-          <div className="space-y-1 pt-4 border-t border-[#edf3f4]">
-            <p className="px-3 pb-2 text-[11px] font-bold text-[#748186] tracking-wide">
-              Validations
+          <div className="pt-4 border-t border-[#eef3f4]">
+            <p className="px-3 pb-2 text-[10px] font-bold tracking-[1.3px] text-[#91a0a6] uppercase">
+              {t.validations}
             </p>
             <button
               type="button"
@@ -135,14 +140,14 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 onOpenNotifications();
                 onCloseMobile();
               }}
-              className="w-full h-10 px-3 rounded-lg text-sm font-bold text-[#3f5156] hover:bg-[#edf7f6] hover:text-[#096475] flex items-center justify-between gap-2 transition-colors cursor-pointer whitespace-nowrap"
+              className="w-full px-3 py-2.5 rounded-[9px] text-[13px] font-semibold text-[#64767e] hover:bg-[#f5f9f9] hover:text-[#172b36] flex items-center justify-between gap-2 transition-colors cursor-pointer whitespace-nowrap"
             >
               <span className="flex items-center gap-3 min-w-0">
-                <Bell className="w-4 h-4 shrink-0 text-[#66757a]" />
-                <span className="truncate">Demandes d&apos;accès</span>
+                <Bell className="w-[17px] h-[17px] shrink-0 text-[#71818a]" />
+                <span className="truncate">{t.accessRequests}</span>
               </span>
               {pendingNotifCount > 0 && (
-                <span className="px-1.5 py-0.5 min-w-[20px] rounded-md bg-[#c0392b] text-white text-[11px] font-bold text-center tabular-nums">
+                <span className="px-1.5 py-0.5 min-w-[20px] rounded-md bg-[#f18b6a] text-white text-[11px] font-bold text-center tabular-nums">
                   {pendingNotifCount}
                 </span>
               )}
@@ -151,15 +156,38 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         )}
       </div>
 
-      {/* Bottom workspace switcher & profile */}
-      <div className="p-3.5 border-t border-[#e8eff1] bg-[#fafcfd] space-y-2.5 shrink-0">
-        <div className="px-2.5 py-2 rounded-lg bg-white border border-[#e4ecee] flex items-center gap-2.5">
-          <span className="w-8 h-8 rounded-lg bg-[#e4f5f4] text-[#096475] text-xs font-black flex items-center justify-center shrink-0">
-            {user.name.charAt(0).toUpperCase()}
-          </span>
+      {/* Bottom status + user card + actions */}
+      <div className="mt-auto pt-4 space-y-3 shrink-0">
+        <div className="flex items-center gap-2.5 bg-[#f7fafb] border border-[#e5ecee] px-3 py-2.5 rounded-[10px]">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              hasDbError ? 'bg-[#e5a13b]' : 'bg-[#29a779]'
+            }`}
+          />
+          <div className="min-w-0">
+            <strong className="block text-[11px] font-bold text-[#172b36] truncate">
+              {hasDbError ? t.supabaseWarning : t.supabaseConnected}
+            </strong>
+            <small className="block text-[10px] text-[#71818a] truncate">
+              {t.liveSync}
+            </small>
+          </div>
+        </div>
+
+        <div className="border-t border-[#e5ecee] pt-3 px-1 flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-full bg-[#d8f1ed] text-[#087c78] text-[11px] font-extrabold flex items-center justify-center shrink-0">
+            {initials}
+          </div>
           <div className="min-w-0 flex-1">
-            <p className="text-xs font-bold text-[#243238] truncate">{user.name}</p>
-            <p className="text-[11px] text-[#6f7d81] truncate">@{user.username}</p>
+            <strong className="block text-xs font-bold text-[#172b36] truncate">
+              {user.name}
+            </strong>
+            <small className="block text-[10px] text-[#71818a] truncate">
+              {workspaceMode === 'admin' ? t.adminSpace : t.learnerSpace}
+            </small>
+            <span className="block text-[9px] font-semibold text-[#087d7a] mt-0.5 truncate">
+              {t.tagline}
+            </span>
           </div>
         </div>
 
@@ -170,11 +198,11 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               onSwitchWorkspace();
               onCloseMobile();
             }}
-            className="w-full h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#edf7f6] hover:bg-[#dff2f0] text-[#096475] text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+            className="w-full h-9 px-3 rounded-lg border border-[#dce6e8] bg-[#f7fafb] hover:bg-[#e8f8f6] text-[#087c78] text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
           >
             <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">
-              {workspaceMode === 'admin' ? 'Vue Apprenant' : 'Vue Administration'}
+              {workspaceMode === 'admin' ? t.switchToLearner : t.switchToAdmin}
             </span>
           </button>
         )}
@@ -182,10 +210,10 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         <button
           type="button"
           onClick={onLogout}
-          className="w-full h-9 px-3 rounded-lg border border-[#f2d0cd] bg-white hover:bg-[#fdf2f2] text-[#c0392b] text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+          className="w-full h-9 px-3 rounded-lg border border-[#f2d6cb] bg-white hover:bg-[#fff0e8] text-[#bc7545] text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
         >
           <LogOut className="w-3.5 h-3.5 shrink-0" />
-          <span>Déconnexion</span>
+          <span>{t.logout}</span>
         </button>
       </div>
     </div>
@@ -193,15 +221,13 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
 
   return (
     <>
-      {/* Desktop fixed sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen z-30">
+      <aside className="hidden lg:block w-[248px] shrink-0 sticky top-0 h-screen z-30">
         {sidebarBody}
       </aside>
 
-      {/* Mobile slide-over sidebar */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex bg-[#0d272c]/40 backdrop-blur-[2px]">
-          <div className="w-72 max-w-[85vw] h-full shadow-2xl">{sidebarBody}</div>
+        <div className="fixed inset-0 z-50 lg:hidden flex bg-[#172b36]/40 backdrop-blur-[2px]">
+          <div className="w-[264px] max-w-[85vw] h-full shadow-2xl">{sidebarBody}</div>
           <div className="flex-1" onClick={onCloseMobile} />
         </div>
       )}

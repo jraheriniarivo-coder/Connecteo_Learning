@@ -2,24 +2,35 @@
 
 @layer base {
   :root {
+    --connecteo-ink: #172b36;
+    --connecteo-muted: #71818a;
     --connecteo-primary: #00afa9;
-    --connecteo-primary-dark: #096475;
-    --connecteo-primary-light: #cce1e1;
+    --connecteo-primary-dark: #087d7a;
+    --connecteo-sapphire: #096475;
+    --connecteo-pale: #e7f7f5;
+    --connecteo-line: #e5ecee;
+    --connecteo-bg: #f6f9fa;
     --connecteo-purple: #7200a9;
     --connecteo-amber: #ffa900;
     --connecteo-gray: #808284;
   }
 
   html {
-    font-family: 'Mada', -apple-system, BlinkMacSystemFont, sans-serif;
-    background-color: #f4f7f8;
-    color: #1f2d32;
+    font-family: 'DM Sans', sans-serif;
+    background-color: #f6f9fa;
+    color: #172b36;
+    font-size: 14px;
     -webkit-font-smoothing: antialiased;
   }
 
   body {
     margin: 0;
     min-height: 100vh;
+    font-family: 'DM Sans', sans-serif;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Manrope', sans-serif;
   }
 
   .tabular-nums {
@@ -27,7 +38,42 @@
   }
 
   .font-mono-tabular {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    font-family: 'DM Sans', sans-serif;
     font-variant-numeric: tabular-nums;
   }
+}
+
+.connecteo-panel {
+  background: #ffffff;
+  border: 1px solid #e5ecee;
+  border-radius: 12px;
+  box-shadow: 0 8px 30px rgba(24, 54, 65, 0.045);
+}
+
+.course-art-header {
+  position: relative;
+  overflow: hidden;
+}
+
+.course-art-header::before,
+.course-art-header::after {
+  content: "";
+  position: absolute;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  pointer-events: none;
+}
+
+.course-art-header::before {
+  width: 120px;
+  height: 120px;
+  right: -24px;
+  top: -46px;
+}
+
+.course-art-header::after {
+  width: 82px;
+  height: 82px;
+  right: 18px;
+  top: 26px;
 }

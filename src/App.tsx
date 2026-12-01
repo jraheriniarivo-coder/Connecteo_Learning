@@ -32,19 +32,7 @@ import { AffectationModal } from './components/AffectationModal';
 import { SessionModal } from './components/SessionModal';
 import { NotificationPanel } from './components/NotificationPanel';
 import { CoursePlayerView } from './components/CoursePlayerView';
-
-const ADMIN_NAV: NavItem[] = [
-  { id: 'global', label: 'Vue globale' },
-  { id: 'cours', label: 'Gestion des cours' },
-  { id: 'utilisateurs', label: 'Utilisateurs' },
-  { id: 'resultats', label: 'Résultats' },
-];
-
-const LEARNER_NAV: NavItem[] = [
-  { id: 'dashboard', label: 'Tableau de bord' },
-  { id: 'catalogue', label: 'Catalogue' },
-  { id: 'mes-formations', label: 'Mes formations' },
-];
+import { APP_STRINGS, type AppLanguage } from './lib/i18n';
 
 export default function App() {
   const [user, setUser] = useState<UserSession | null>(() => {
@@ -85,6 +73,7 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifLoading, setNotifLoading] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [lang, setLang] = useState<AppLanguage>('fr');
 
   // Modals & Player
   const [courseModalOpen, setCourseModalOpen] = useState(false);
@@ -379,11 +368,28 @@ export default function App() {
     );
   }
 
+  const str = APP_STRINGS[lang];
+  const adminNav: NavItem[] = [
+    { id: 'global', label: str.overview },
+    { id: 'cours', label: str.courses },
+    { id: 'utilisateurs', label: str.users },
+    { id: 'resultats', label: str.results },
+  ];
+  const learnerNav: NavItem[] = [
+    { id: 'dashboard', label: str.dashboard },
+    { id: 'catalogue', label: str.catalog },
+    { id: 'mes-formations', label: str.myCourses },
+  ];
+
+  const handleSwitchWorkspace = (target?: 'admin' | 'learner') => {
+    setWorkspaceMode((prev) => target ?? (prev === 'admin' ? 'learner' : 'admin'));
+  };
+
   return (
-    <div className="min-h-screen flex bg-[#f4f7f8]">
+    <div className="min-h-screen flex bg-[#f6f9fa]">
       <SidebarNav
         user={user}
-        navItems={workspaceMode === 'admin' ? ADMIN_NAV : LEARNER_NAV}
+        navItems={workspaceMode === 'admin' ? adminNav : learnerNav}
         activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
         onSelectNav={(id) => {
           if (workspaceMode === 'admin') setAdminTab(id as AdminTab);
@@ -391,10 +397,7 @@ export default function App() {
         }}
         workspaceMode={workspaceMode}
         onSwitchWorkspace={
-          user.role === 'admin'
-            ? () =>
-                setWorkspaceMode((m) => (m === 'admin' ? 'learner' : 'admin'))
-            : undefined
+          user.role === 'admin' ? () => handleSwitchWorkspace() : undefined
         }
         pendingNotifCount={pendingRequests.length}
         onOpenNotifications={() => {
@@ -404,23 +407,29 @@ export default function App() {
         onLogout={handleLogout}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
+        lang={lang}
+        hasDbError={Boolean(connectionError)}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
         <TopBar
           user={user}
-          navItems={workspaceMode === 'admin' ? ADMIN_NAV : LEARNER_NAV}
+          navItems={workspaceMode === 'admin' ? adminNav : learnerNav}
           activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
           workspaceMode={workspaceMode}
+          onSwitchWorkspace={user.role === 'admin' ? handleSwitchWorkspace : undefined}
           pendingNotifCount={pendingRequests.length}
           onOpenNotifications={() => {
             setNotifOpen(true);
             void refreshNotifications();
           }}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          onLogout={handleLogout}
+          lang={lang}
+          onToggleLang={() => setLang((l) => (l === 'fr' ? 'en' : 'fr'))}
         />
 
-        <main className="flex-1 w-full max-w-[1360px] mx-auto px-4 sm:px-8 py-7 space-y-6">
+        <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-7 space-y-6">
         {connectionError && (
           <div
             role="alert"
@@ -473,10 +482,13 @@ export default function App() {
         ) : workspaceMode === 'admin' ? (
           <AdminDashboard
             activeTab={adminTab}
+            userName={user.name}
+            lang={lang}
             courses={courses}
             groups={groups}
             profiles={profiles}
             progressList={progressList}
+            onNavigateTab={(tab) => setAdminTab(tab)}
             onAddCourse={() => {
               setEditingCourse(null);
               setCourseModalOpen(true);
@@ -499,11 +511,13 @@ export default function App() {
         ) : (
           <LearnerView
             activeTab={learnerTab}
+            lang={lang}
             user={user}
             courses={courses}
             userEnrollments={userEnrollments}
             userPendingRequests={userPendingRequests}
             learnerProgress={learnerProgress}
+            onNavigateTab={(tab) => setLearnerTab(tab)}
             onLaunchCourse={(course) =>
               setPlayingCourse({ course, previewOnly: false })
             }
@@ -512,8 +526,9 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-[#e2ecee] bg-white/70 py-5 px-6 text-center text-xs text-[#6f7d81]">
-        © 2026 Connecteo — Tous droits réservés.
+      <footer className="border-t border-[#e5ecee] bg-white/70 py-4 px-6 sm:px-8 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#71818a]">
+        <span>Connecteo Learning LMS</span>
+        <span>© 2026 Connecteo — {str.tagline}</span>
       </footer>
       </div>
 
@@ -553,6 +568,9 @@ export default function App() {
         profiles={profiles}
         progressList={progressList}
         onClose={() => setSessionCourse(null)}
+        onUpdated={async () => {
+          await loadAllData(user);
+        }}
       />
 
       <NotificationPanel
