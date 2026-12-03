@@ -17,18 +17,20 @@ jobs:
     steps:
       - name: Verify required secrets
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || secrets.VITE_SUPABASE_URL || vars.SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
         run: |
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
-            echo "Erreur : définissez SUPABASE_URL et SUPABASE_ANON_KEY dans GitHub → Settings → Secrets and variables → Actions."
+            echo "Erreur : secret(s) manquant(s) dans GitHub → Settings → Secrets and variables → Actions → Repository secrets."
+            [ -z "$SUPABASE_URL" ] && echo "- SUPABASE_URL (ou VITE_SUPABASE_URL) est vide"
+            [ -z "$SUPABASE_ANON_KEY" ] && echo "- SUPABASE_ANON_KEY (ou VITE_SUPABASE_ANON_KEY) est vide"
             exit 1
           fi
 
       - name: Query Supabase REST API
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || secrets.VITE_SUPABASE_URL || vars.SUPABASE_URL || vars.VITE_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
         run: |
           BASE_URL="${SUPABASE_URL%/}"
           STATUS_CODE=$(curl -sS -o /tmp/supabase_response.txt -w "%{http_code}" \
