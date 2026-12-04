@@ -9,9 +9,13 @@ import {
   Layers,
   Presentation,
   RefreshCw,
+  Palette,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import type {
   Course,
+  CourseBrandMode,
   CourseModule,
   CourseTheme,
   CourseType,
@@ -97,6 +101,15 @@ export const CourseModal: React.FC<CourseModalProps> = ({
   const [docFileName, setDocFileName] = useState('');
   const [docParsing, setDocParsing] = useState(false);
   const [docFormat, setDocFormat] = useState<InteractiveFormat>('slides');
+  const [docBrandMode, setDocBrandMode] = useState<CourseBrandMode>('original');
+  const [docIncludeLogos, setDocIncludeLogos] = useState(true);
+  const [docBrandColors, setDocBrandColors] = useState<{
+    primary: string;
+    secondary: string;
+  }>({ primary: '#00afa9', secondary: '#096475' });
+  const [docLogos, setDocLogos] = useState<string[]>([]);
+  const [docTotalWords, setDocTotalWords] = useState(0);
+  const [expandedDocSlideIdx, setExpandedDocSlideIdx] = useState<number | null>(null);
   const [docSlides, setDocSlides] = useState<ExtractedSlide[]>([]);
   const [docQuizProposals, setDocQuizProposals] = useState<
     Array<QuizQuestion & { enabled: boolean }>
@@ -117,6 +130,12 @@ export const CourseModal: React.FC<CourseModalProps> = ({
     setDocSlides([]);
     setDocQuizProposals([]);
     setDocFormat('slides');
+    setDocBrandMode('original');
+    setDocIncludeLogos(true);
+    setDocBrandColors({ primary: '#00afa9', secondary: '#096475' });
+    setDocLogos([]);
+    setDocTotalWords(0);
+    setExpandedDocSlideIdx(null);
 
     if (editingCourse) {
       setEditId(editingCourse.id);
@@ -231,6 +250,13 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       const extracted = await parsePresentationOrPdf(file);
       setDocFileName(extracted.fileName);
       setDocSlides(extracted.slides);
+      setDocTotalWords(extracted.totalWords);
+      setDocBrandColors({
+        primary: extracted.detectedBrandColor,
+        secondary: extracted.detectedSecondaryColor,
+      });
+      setDocLogos(extracted.detectedLogos);
+      setExpandedDocSlideIdx(0);
       setDocQuizProposals(
         extracted.proposedQuiz.map((q) => ({ ...q, enabled: true }))
       );
@@ -240,10 +266,12 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       setTheme(extracted.suggestedTheme);
       setDuree(extracted.suggestedDuree);
       setSyllabusText(extracted.suggestedSyllabus.join('\n'));
-      setColor('#00afa9');
+      setColor(
+        docBrandMode === 'original' ? extracted.detectedBrandColor : '#00afa9'
+      );
 
       setInfoMsg(
-        `Document "${extracted.fileName}" converti : ${extracted.slides.length} chapitre(s) extrait(s) et ${extracted.proposedQuiz.length} question(s) de quiz proposées.`
+        `Document "${extracted.fileName}" converti intégralement : ${extracted.slides.length} page(s), ${extracted.totalWords} mot(s) extraits et ${extracted.proposedQuiz.length} question(s) de quiz proposées.`
       );
     } catch (err) {
       setErrorMsg(
@@ -367,8 +395,13 @@ export const CourseModal: React.FC<CourseModalProps> = ({
         theme,
         niveau: Number(niveau) || 1,
         duree: finalDuree || '30 min',
-        accentColor: color,
+        accentColor:
+          docBrandMode === 'original' ? docBrandColors.primary : color,
         format: docFormat,
+        brandMode: docBrandMode,
+        brandSecondaryColor: docBrandColors.secondary,
+        logos: docLogos,
+        includeLogos: docIncludeLogos,
         slides: docSlides,
         quiz: activeQuiz,
       });
@@ -514,10 +547,10 @@ export const CourseModal: React.FC<CourseModalProps> = ({
               <div className="rounded-xl border border-dashed border-[#00afa9] bg-[#f6fbfb] p-6 space-y-4">
                 <div className="space-y-1">
                   <h4 className="text-sm font-bold text-[#096475]">
-                    Convertir un support PowerPoint (.pptx, .ppt) ou PDF en cours interactif Connecteo
+                    Convertir un support PowerPoint (.pptx, .ppt) ou PDF en cours interactif complet
                   </h4>
                   <p className="text-xs text-[#5d6c71]">
-                    Le document est converti automatiquement au format HTML interactif suivant la charte Connecteo avec propositions de quiz de validation.
+                    Chaque page et chaque mot sont repris intégralement (100% sélectionnable et copiable), avec choix de conserver la charte graphique et les logos du PDF ou d&apos;appliquer la charte Connecteo.
                   </p>
                 </div>
 
@@ -525,9 +558,9 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                   <Upload className="w-4 h-4" />
                   <span>
                     {docParsing
-                      ? 'Analyse et conversion du support en cours...'
+                      ? 'Extraction intégrale des pages, textes, couleurs et logos...'
                       : docFileName
-                      ? `Support converti : ${docFileName} (${docSlides.length} chapitre(s))`
+                      ? `Support converti : ${docFileName} (${docSlides.length} page(s) · ${docTotalWords} mots)`
                       : 'Sélectionner un fichier .pptx, .ppt ou .pdf'}
                   </span>
                   <input
@@ -542,10 +575,71 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                   />
                 </label>
 
+                {/* Choix de la charte graphique & logos */}
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-[#243238] flex items-center gap-1.5">
+                    <Palette className="w-3.5 h-3.5 text-[#087d7a]" />
+                    <span>Charte graphique &amp; logos du cours</span>
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDocBrandMode('original');
+                        setColor(docBrandColors.primary);
+                      }}
+                      className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                        docBrandMode === 'original'
+                          ? 'bg-[#e8f8f6] border-[#00afa9] text-[#096475]'
+                          : 'bg-white border-[#dce7e9] text-[#46575c] hover:border-[#00afa9]'
+                      }`}
+                    >
+                      <p className="text-xs font-bold">
+                        Conserver la charte graphique &amp; logos du document
+                      </p>
+                      <p className="text-[11px] opacity-80 mt-0.5 leading-snug">
+                        Reprend fidèlement chaque page du PDF (couleurs, mise en page, logos) avec texte intégral cliquable et copiable par-dessus.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDocBrandMode('connecteo');
+                        setColor('#00afa9');
+                      }}
+                      className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                        docBrandMode === 'connecteo'
+                          ? 'bg-[#e8f8f6] border-[#00afa9] text-[#096475]'
+                          : 'bg-white border-[#dce7e9] text-[#46575c] hover:border-[#00afa9]'
+                      }`}
+                    >
+                      <p className="text-xs font-bold">
+                        Appliquer la charte Connecteo Learning
+                      </p>
+                      <p className="text-[11px] opacity-80 mt-0.5 leading-snug">
+                        Restitue 100% des mots et paragraphes de chaque page dans le style épuré Connecteo (#00afa9).
+                      </p>
+                    </button>
+                  </div>
+
+                  {docBrandMode === 'connecteo' && docLogos.length > 0 && (
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#096475] pt-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={docIncludeLogos}
+                        onChange={(e) => setDocIncludeLogos(e.target.checked)}
+                        className="accent-[#00afa9]"
+                      />
+                      <span>Conserver malgré tout les logos détectés dans l&apos;en-tête</span>
+                    </label>
+                  )}
+                </div>
+
                 {/* Choix du format d'interactivité */}
                 <div className="space-y-2">
                   <p className="text-xs font-bold text-[#243238]">
-                    Format d&apos;interactivité Connecteo
+                    Format de navigation interactive
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     {(
@@ -553,17 +647,17 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                         {
                           id: 'slides',
                           label: 'Diaporama interactif',
-                          desc: 'Navigation étape par étape avec barre de progression',
+                          desc: 'Navigation page par page avec barre de progression',
                         },
                         {
                           id: 'tabs',
                           label: 'Modules par onglets',
-                          desc: 'Sommaire latéral cliquable et validation par chapitre',
+                          desc: 'Sommaire latéral cliquable et validation par page',
                         },
                         {
                           id: 'accordion',
-                          label: 'Fiches mémo dépliables',
-                          desc: 'Accordéons synthétiques avec suivi de lecture',
+                          label: 'Fiches dépliables',
+                          desc: 'Accordéons par page avec suivi de lecture',
                         },
                       ] as const
                     ).map((fmt) => {
@@ -592,15 +686,15 @@ export const CourseModal: React.FC<CourseModalProps> = ({
 
               {docSlides.length > 0 && (
                 <>
-                  {/* Aperçu des chapitres extraits */}
+                  {/* Aperçu des pages extraites (100% du texte + logos/couleurs détectés) */}
                   <div className="rounded-xl border border-[#dce7e9] bg-white p-5 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#edf3f4] pb-3">
                       <div>
                         <h4 className="text-sm font-bold text-[#096475]">
-                          Structure extraite ({docSlides.length} chapitre(s))
+                          Contenu intégral extrait ({docSlides.length} page(s) · {docTotalWords} mot(s))
                         </h4>
                         <p className="text-xs text-[#6f7d81]">
-                          Durée estimée : {duree || '30 min'} · Thématique suggérée : {theme}
+                          Durée estimée : {duree || '30 min'} · Thématique : {theme} · Cliquez sur une page pour vérifier le texte complet
                         </p>
                       </div>
                       <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#096475] cursor-pointer">
@@ -614,17 +708,79 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                       </label>
                     </div>
 
-                    <div className="max-h-44 overflow-y-auto divide-y divide-[#f0f3f4] text-xs">
-                      {docSlides.map((s) => (
-                        <div key={s.index} className="py-2 flex items-start justify-between gap-3">
-                          <span className="font-semibold text-[#172b36]">
-                            {s.index}. {s.title}
+                    {/* Couleurs & logos détectés */}
+                    <div className="flex flex-wrap items-center gap-4 text-xs bg-[#fbfdfd] border border-[#edf3f4] rounded-lg px-3.5 py-2.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-[#5d6c71]">Palette détectée :</span>
+                        <span
+                          className="w-4 h-4 rounded border border-black/15 inline-block"
+                          style={{ backgroundColor: docBrandColors.primary }}
+                          title={docBrandColors.primary}
+                        />
+                        <span
+                          className="w-4 h-4 rounded border border-black/15 inline-block"
+                          style={{ backgroundColor: docBrandColors.secondary }}
+                          title={docBrandColors.secondary}
+                        />
+                      </div>
+                      {docLogos.length > 0 && (
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-semibold text-[#5d6c71]">
+                            Logo(s) détecté(s) :
                           </span>
-                          <span className="text-[#71818a] shrink-0 tabular-nums">
-                            {s.points.length} point(s)
-                          </span>
+                          {docLogos.map((src, i) => (
+                            <img
+                              key={i}
+                              src={src}
+                              alt={`Logo ${i + 1}`}
+                              className="h-7 max-w-[90px] object-contain rounded border border-[#dce7e9] bg-white px-1"
+                            />
+                          ))}
                         </div>
-                      ))}
+                      )}
+                    </div>
+
+                    <div className="max-h-64 overflow-y-auto divide-y divide-[#f0f3f4] text-xs">
+                      {docSlides.map((s, idx) => {
+                        const isOpen = expandedDocSlideIdx === idx;
+                        return (
+                          <div key={s.index} className="py-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedDocSlideIdx(isOpen ? null : idx)
+                              }
+                              className="w-full flex items-center justify-between gap-3 text-left cursor-pointer hover:text-[#087c78]"
+                            >
+                              <span className="font-semibold text-[#172b36]">
+                                {s.index}. {s.title}
+                              </span>
+                              <span className="inline-flex items-center gap-2 text-[#71818a] shrink-0 tabular-nums">
+                                <span>{s.wordCount} mot(s)</span>
+                                {isOpen ? (
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                )}
+                              </span>
+                            </button>
+                            {isOpen && (
+                              <div className="mt-2 p-3 rounded-lg bg-[#f6f9fa] border border-[#e5ecee] space-y-2">
+                                {s.pageImageDataUrl && (
+                                  <img
+                                    src={s.pageImageDataUrl}
+                                    alt={`Aperçu page ${s.index}`}
+                                    className="max-h-40 rounded border border-[#dce7e9] bg-white object-contain"
+                                  />
+                                )}
+                                <pre className="whitespace-pre-wrap font-sans text-[11.5px] text-[#263942] leading-relaxed select-text">
+                                  {s.rawText || s.points.join('\n')}
+                                </pre>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
 

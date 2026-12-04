@@ -1,6 +1,7 @@
 export type UserRole = 'admin' | 'formateur' | 'apprenant';
 
 export type InteractiveFormat = 'slides' | 'tabs' | 'accordion';
+export type CourseBrandMode = 'original' | 'connecteo';
 
 export interface UserSession {
   username: string;

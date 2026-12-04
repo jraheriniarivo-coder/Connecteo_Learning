@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import * as pdfjsLib from 'pdfjs-dist';
 import type {
+  CourseBrandMode,
   CourseTheme,
   InteractiveFormat,
   QuizQuestion,
@@ -14,11 +15,27 @@ if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
   ).toString();
 }
 
+export interface ExtractedTextOverlayItem {
+  x: number;
+  y: number;
+  w: number;
+  fs: number;
+  angle: number;
+  text: string;
+}
+
 export interface ExtractedSlide {
   index: number;
   title: string;
   points: string[];
+  rawText: string;
+  wordCount: number;
   notes?: string;
+  pageImageDataUrl?: string;
+  pageWidth?: number;
+  pageHeight?: number;
+  textOverlay?: ExtractedTextOverlayItem[];
+  embeddedImages?: string[];
 }
 
 export interface ExtractedDocumentCourse {
@@ -29,8 +46,20 @@ export interface ExtractedDocumentCourse {
   suggestedTheme: CourseTheme;
   suggestedDuree: string;
   suggestedSyllabus: string[];
+  totalWords: number;
+  detectedBrandColor: string;
+  detectedSecondaryColor: string;
+  detectedLogos: string[];
   slides: ExtractedSlide[];
   proposedQuiz: QuizQuestion[];
+}
+
+const SAFE_DATA_IMAGE_RE =
+  /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function sanitizeSafeImageUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  return SAFE_DATA_IMAGE_RE.test(url) ? url : undefined;
 }
 
 function escapeHtml(text: string): string {
@@ -57,6 +86,12 @@ function cleanFileNameToTitle(fileName: string): string {
     .replace(/[-_]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function countWords(text: string): number {
+  const clean = text.trim();
+  if (!clean) return 0;
+  return clean.split(/\s+/).filter(Boolean).length;
 }
 
 function detectThemeFromContent(text: string): CourseTheme {
@@ -89,83 +124,476 @@ function estimateCourseDuration(slideCount: number): string {
   return `${mins} min`;
 }
 
-function normalizePoints(lines: string[]): { title: string; points: string[] } {
+/**
+ * Conserve 100% des lignes extraites sans aucune troncature (.slice).
+ * Ne supprime aucun mot ni caractère significatif.
+ */
+function buildCompletePageStructure(
+  lines: string[],
+  fallbackLabel: string
+): { title: string; points: string[]; rawText: string } {
   const cleanLines = lines
     .map((l) => l.replace(/\s+/g, ' ').trim())
-    .filter((l) => l.length > 1);
+    .filter((l) => l.length > 0);
+
+  const rawText = cleanLines.join('\n');
 
   if (cleanLines.length === 0) {
-    return { title: 'Section sans texte', points: [] };
-  }
-
-  const first = cleanLines[0];
-  const rest = cleanLines.slice(1);
-  // Si la première ligne est courte, elle fait office de titre de slide/page
-  if (first.length <= 95) {
     return {
-      title: first,
-      points: rest.slice(0, 12),
+      title: fallbackLabel,
+      points: [],
+      rawText: '',
     };
   }
 
-  // Sinon, extraire un titre court depuis la première phrase
+  const first = cleanLines[0];
+  if (first.length <= 105 && cleanLines.length > 1) {
+    return {
+      title: first,
+      points: cleanLines.slice(1),
+      rawText,
+    };
+  }
+
+  if (first.length <= 105 && cleanLines.length === 1) {
+    return {
+      title: first,
+      points: [first],
+      rawText,
+    };
+  }
+
   const sentenceEnd = first.search(/[.!?]\s/);
   const shortTitle =
-    sentenceEnd > 10 && sentenceEnd < 80
+    sentenceEnd > 10 && sentenceEnd < 85
       ? first.slice(0, sentenceEnd)
-      : `${first.slice(0, 68)}...`;
+      : `${first.slice(0, 72)}...`;
+
   return {
     title: shortTitle,
-    points: cleanLines.slice(0, 12),
+    points: cleanLines,
+    rawText,
   };
 }
 
-async function extractPdfSlides(file: File): Promise<ExtractedSlide[]> {
+function rgbToHex(r: number, g: number, b: number): string {
+  const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
+  return (
+    '#' +
+    [clamp(r), clamp(g), clamp(b)]
+      .map((v) => v.toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function darkenHex(hex: string, factor = 0.72): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return '#096475';
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return rgbToHex(r * factor, g * factor, b * factor);
+}
+
+function detectDominantBrandColors(
+  canvas: HTMLCanvasElement
+): { primary: string; secondary: string } {
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { primary: '#00afa9', secondary: '#096475' };
+    const { width, height } = canvas;
+    const data = ctx.getImageData(0, 0, width, height).data;
+    const buckets = new Map<
+      string,
+      { count: number; rSum: number; gSum: number; bSum: number; sat: number }
+    >();
+
+    const step = 6;
+    for (let y = 0; y < height; y += step) {
+      for (let x = 0; x < width; x += step) {
+        const idx = (y * width + x) * 4;
+        const a = data[idx + 3];
+        if (a < 180) continue;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        const delta = max - min;
+        // Exclut blanc, quasi-noir et gris neutres
+        if (max > 238 && min > 220) continue;
+        if (max < 35) continue;
+        if (delta < 28) continue;
+
+        const qr = Math.round(r / 24) * 24;
+        const qg = Math.round(g / 24) * 24;
+        const qb = Math.round(b / 24) * 24;
+        const key = `${qr}-${qg}-${qb}`;
+        const existing = buckets.get(key) || {
+          count: 0,
+          rSum: 0,
+          gSum: 0,
+          bSum: 0,
+          sat: delta,
+        };
+        // Favorise légèrement la zone haute (en-tête / bandeau charte graphique)
+        const weight = y < height * 0.25 ? 2 : 1;
+        existing.count += weight;
+        existing.rSum += r * weight;
+        existing.gSum += g * weight;
+        existing.bSum += b * weight;
+        buckets.set(key, existing);
+      }
+    }
+
+    const sorted = Array.from(buckets.values()).sort(
+      (a, b) => b.count * (1 + b.sat / 255) - a.count * (1 + a.sat / 255)
+    );
+
+    if (sorted.length === 0) {
+      return { primary: '#00afa9', secondary: '#096475' };
+    }
+
+    const top = sorted[0];
+    const primary = rgbToHex(
+      top.rSum / top.count,
+      top.gSum / top.count,
+      top.bSum / top.count
+    );
+
+    const secondaryEntry = sorted.find((b) => {
+      const dr = Math.abs(b.rSum / b.count - top.rSum / top.count);
+      const dg = Math.abs(b.gSum / b.count - top.gSum / top.count);
+      const db = Math.abs(b.bSum / b.count - top.bSum / top.count);
+      return dr + dg + db > 110;
+    });
+
+    const secondary = secondaryEntry
+      ? rgbToHex(
+          secondaryEntry.rSum / secondaryEntry.count,
+          secondaryEntry.gSum / secondaryEntry.count,
+          secondaryEntry.bSum / secondaryEntry.count
+        )
+      : darkenHex(primary, 0.68);
+
+    return { primary, secondary };
+  } catch {
+    return { primary: '#00afa9', secondary: '#096475' };
+  }
+}
+
+interface RawPositionedItem {
+  vx: number;
+  vy: number;
+  vw: number;
+  fs: number;
+  angle: number;
+  str: string;
+}
+
+function clusterLinesInReadingOrder(items: RawPositionedItem[]): string[] {
+  if (items.length === 0) return [];
+
+  // Tri vertical d'abord puis horizontal
+  const sorted = [...items].sort((a, b) => {
+    if (Math.abs(a.vy - b.vy) > Math.max(4, Math.min(a.fs, b.fs) * 0.45)) {
+      return a.vy - b.vy;
+    }
+    return a.vx - b.vx;
+  });
+
+  const rows: RawPositionedItem[][] = [];
+  sorted.forEach((item) => {
+    const lastRow = rows[rows.length - 1];
+    if (!lastRow) {
+      rows.push([item]);
+      return;
+    }
+    const avgY = lastRow.reduce((acc, r) => acc + r.vy, 0) / lastRow.length;
+    const avgFs = lastRow.reduce((acc, r) => acc + r.fs, 0) / lastRow.length;
+    const tol = Math.max(4, Math.min(item.fs, avgFs) * 0.48);
+    if (Math.abs(item.vy - avgY) <= tol) {
+      lastRow.push(item);
+    } else {
+      rows.push([item]);
+    }
+  });
+
+  const lines: string[] = [];
+  rows.forEach((row) => {
+    row.sort((a, b) => a.vx - b.vx);
+    let line = '';
+    let prev: RawPositionedItem | null = null;
+    row.forEach((curr) => {
+      const piece = curr.str;
+      if (!prev) {
+        line = piece;
+      } else {
+        const gap = curr.vx - (prev.vx + prev.vw);
+        const minFs = Math.max(6, Math.min(prev.fs, curr.fs));
+        const hasEdgeSpace = /\s$/.test(line) || /^\s/.test(piece);
+        if (hasEdgeSpace) {
+          line += piece;
+        } else if (gap > minFs * 2.2) {
+          line += '   ' + piece;
+        } else if (gap >= minFs * 0.14) {
+          line += ' ' + piece;
+        } else {
+          // Items contigus sans espace : ne coupe pas le mot
+          line += piece;
+        }
+      }
+      prev = curr;
+    });
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (clean.length > 0) {
+      lines.push(clean);
+    }
+  });
+
+  return lines;
+}
+
+function pdfObjImageToDataUrl(
+  imgObj: Record<string, unknown>,
+  maxW = 480,
+  maxH = 260
+): string | null {
+  try {
+    const w = Number(imgObj.width || 0);
+    const h = Number(imgObj.height || 0);
+    if (w < 36 || h < 18 || w > 3000 || h > 3000) return null;
+
+    const canvas = document.createElement('canvas');
+    const ratio = Math.min(1, maxW / w, maxH / h);
+    canvas.width = Math.max(1, Math.round(w * ratio));
+    canvas.height = Math.max(1, Math.round(h * ratio));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    if (imgObj.bitmap && typeof ImageBitmap !== 'undefined' && imgObj.bitmap instanceof ImageBitmap) {
+      ctx.drawImage(imgObj.bitmap, 0, 0, canvas.width, canvas.height);
+      const url = canvas.toDataURL('image/png');
+      return sanitizeSafeImageUrl(url) || null;
+    }
+
+    const raw = imgObj.data as Uint8ClampedArray | Uint8Array | undefined;
+    if (!raw || raw.length === 0) return null;
+
+    const srcCanvas = document.createElement('canvas');
+    srcCanvas.width = w;
+    srcCanvas.height = h;
+    const srcCtx = srcCanvas.getContext('2d');
+    if (!srcCtx) return null;
+    const imgData = srcCtx.createImageData(w, h);
+    const pxCount = w * h;
+
+    if (raw.length === pxCount * 4) {
+      imgData.data.set(raw);
+    } else if (raw.length === pxCount * 3) {
+      for (let i = 0, j = 0; i < raw.length; i += 3, j += 4) {
+        imgData.data[j] = raw[i];
+        imgData.data[j + 1] = raw[i + 1];
+        imgData.data[j + 2] = raw[i + 2];
+        imgData.data[j + 3] = 255;
+      }
+    } else if (raw.length === pxCount) {
+      for (let i = 0, j = 0; i < raw.length; i++, j += 4) {
+        imgData.data[j] = raw[i];
+        imgData.data[j + 1] = raw[i];
+        imgData.data[j + 2] = raw[i];
+        imgData.data[j + 3] = 255;
+      }
+    } else {
+      return null;
+    }
+
+    srcCtx.putImageData(imgData, 0, 0);
+    ctx.drawImage(srcCanvas, 0, 0, canvas.width, canvas.height);
+    const url = canvas.toDataURL('image/png');
+    return sanitizeSafeImageUrl(url) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function extractPdfLogosFromPage(
+  page: pdfjsLib.PDFPageProxy,
+  pageViewportWidth: number,
+  pageViewportHeight: number
+): Promise<string[]> {
+  const logos: string[] = [];
+  const seenSig = new Set<string>();
+  try {
+    const opList = await page.getOperatorList();
+    const ops = pdfjsLib.OPS;
+    for (let i = 0; i < opList.fnArray.length && logos.length < 4; i++) {
+      const fn = opList.fnArray[i];
+      if (fn !== ops.paintImageXObject && fn !== ops.paintImageXObjectRepeat) continue;
+      const objName = opList.argsArray[i]?.[0];
+      if (typeof objName !== 'string') continue;
+
+      let imgObj: unknown = null;
+      if (page.objs.has(objName)) {
+        imgObj = page.objs.get(objName);
+      } else if (page.commonObjs.has(objName)) {
+        imgObj = page.commonObjs.get(objName);
+      }
+      if (!imgObj || typeof imgObj !== 'object') continue;
+
+      const rec = imgObj as Record<string, unknown>;
+      const w = Number(rec.width || 0);
+      const h = Number(rec.height || 0);
+      // Exclut les images pleine page (fonds) ou micro-artefacts
+      const areaRatio = (w * h) / Math.max(1, pageViewportWidth * pageViewportHeight);
+      if (areaRatio > 0.52) continue;
+
+      const url = pdfObjImageToDataUrl(rec);
+      if (url && !seenSig.has(url.slice(0, 120) + url.length)) {
+        seenSig.add(url.slice(0, 120) + url.length);
+        logos.push(url);
+      }
+    }
+  } catch {
+    // Fallback silencieux : les logos restent de toute façon visibles dans le rendu pageImageDataUrl
+  }
+  return logos;
+}
+
+async function extractPdfContent(file: File): Promise<{
+  slides: ExtractedSlide[];
+  detectedBrandColor: string;
+  detectedSecondaryColor: string;
+  detectedLogos: string[];
+}> {
   const buffer = await file.arrayBuffer();
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
   const pdf = await loadingTask.promise;
   const slides: ExtractedSlide[] = [];
 
-  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+  const numPages = pdf.numPages;
+  const targetWidth = numPages > 30 ? 760 : numPages > 16 ? 880 : 1020;
+  const jpegQuality = numPages > 25 ? 0.72 : 0.82;
+
+  let detectedBrandColor = '#00afa9';
+  let detectedSecondaryColor = '#096475';
+  const detectedLogos: string[] = [];
+  const seenLogos = new Set<string>();
+
+  for (let pageNum = 1; pageNum <= numPages; pageNum++) {
     const page = await pdf.getPage(pageNum);
+    const baseViewport = page.getViewport({ scale: 1 });
+    const renderScale = Math.min(2.0, Math.max(0.8, targetWidth / Math.max(1, baseViewport.width)));
+    const viewport = page.getViewport({ scale: renderScale });
+
+    // 1. Rendu fidèle sur canvas (conserve la charte, couleurs, mise en page et tous les logos du PDF)
+    let pageImageDataUrl: string | undefined;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(viewport.width);
+      canvas.height = Math.round(viewport.height);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({
+          canvas,
+          viewport,
+          background: '#ffffff',
+        }).promise;
+        const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+        pageImageDataUrl = sanitizeSafeImageUrl(dataUrl);
+
+        if (pageNum === 1) {
+          const colors = detectDominantBrandColors(canvas);
+          detectedBrandColor = colors.primary;
+          detectedSecondaryColor = colors.secondary;
+        }
+      }
+    } catch {
+      pageImageDataUrl = undefined;
+    }
+
+    // Extraction optionnelle de logos raster des 2 premières pages pour l'en-tête
+    if (pageNum <= 2) {
+      const pageLogos = await extractPdfLogosFromPage(page, viewport.width, viewport.height);
+      pageLogos.forEach((l) => {
+        if (!seenLogos.has(l) && detectedLogos.length < 3) {
+          seenLogos.add(l);
+          detectedLogos.push(l);
+        }
+      });
+    }
+
+    // 2. Extraction 100% intégrale du texte + coordonnées exactes pour calque SVG copiable
     const content = await page.getTextContent();
-    const linesMap = new Map<number, Array<{ x: number; text: string }>>();
+    const positionedItems: RawPositionedItem[] = [];
+    const textOverlay: ExtractedTextOverlayItem[] = [];
 
     content.items.forEach((rawItem) => {
       if (!('str' in rawItem) || typeof rawItem.str !== 'string') return;
-      const text = rawItem.str.trim();
-      if (!text) return;
-      const transform = Array.isArray(rawItem.transform) ? rawItem.transform : [1, 0, 0, 1, 0, 0];
-      const x = Number(transform[4] || 0);
-      const y = Math.round(Number(transform[5] || 0) / 4) * 4;
-      const bucket = linesMap.get(y) || [];
-      bucket.push({ x, text });
-      linesMap.set(y, bucket);
+      const str = rawItem.str;
+      if (str.trim().length === 0) return;
+
+      const tr = pdfjsLib.Util.transform(
+        viewport.transform,
+        Array.isArray(rawItem.transform) ? rawItem.transform : [1, 0, 0, 1, 0, 0]
+      );
+      const ta = Number(tr[0] || 0);
+      const tb = Number(tr[1] || 0);
+      const tc = Number(tr[2] || 0);
+      const td = Number(tr[3] || 0);
+      const tx = Number(tr[4] || 0);
+      const ty = Number(tr[5] || 0);
+
+      const fs = Math.max(6, Math.hypot(tc, td) || Math.hypot(ta, tb) || 11);
+      const vw = Math.max(1, Number(rawItem.width || 0) * renderScale);
+      const angle = Math.abs(tb) > 0.05 ? Math.round((Math.atan2(tb, ta) * 180) / Math.PI * 10) / 10 : 0;
+
+      positionedItems.push({
+        vx: tx,
+        vy: ty,
+        vw,
+        fs,
+        angle,
+        str,
+      });
+
+      textOverlay.push({
+        x: Math.round(tx * 10) / 10,
+        y: Math.round(ty * 10) / 10,
+        w: Math.round(vw * 10) / 10,
+        fs: Math.round(fs * 10) / 10,
+        angle,
+        text: str,
+      });
     });
 
-    const sortedYs = Array.from(linesMap.keys()).sort((a, b) => b - a);
-    const lines = sortedYs.map((y) => {
-      const items = (linesMap.get(y) || []).sort((a, b) => a.x - b.x);
-      return items.map((i) => i.text).join(' ').replace(/\s+/g, ' ').trim();
-    });
+    const lines = clusterLinesInReadingOrder(positionedItems);
+    const { title, points, rawText } = buildCompletePageStructure(
+      lines,
+      `Page ${pageNum}`
+    );
 
-    const { title, points } = normalizePoints(lines);
-    if (points.length === 0 && title === 'Section sans texte') {
-      slides.push({
-        index: pageNum,
-        title: `Page ${pageNum}`,
-        points: ['Contenu visuel ou diapositive de présentation.'],
-      });
-    } else {
-      slides.push({
-        index: pageNum,
-        title: title || `Page ${pageNum}`,
-        points: points.length > 0 ? points : [title],
-      });
-    }
+    slides.push({
+      index: pageNum,
+      title: title || `Page ${pageNum}`,
+      points: points.length > 0 ? points : ['Page visuelle sans texte détecté.'],
+      rawText,
+      wordCount: countWords(rawText),
+      pageImageDataUrl,
+      pageWidth: Math.round(viewport.width),
+      pageHeight: Math.round(viewport.height),
+      textOverlay,
+    });
   }
 
-  return slides;
+  return {
+    slides,
+    detectedBrandColor,
+    detectedSecondaryColor,
+    detectedLogos,
+  };
 }
 
 function extractXmlParagraphs(xmlText: string): string[] {
@@ -192,9 +620,94 @@ function extractXmlParagraphs(xmlText: string): string[] {
   return paragraphs;
 }
 
-async function extractPptxSlides(file: File): Promise<ExtractedSlide[]> {
+function resolvePptxMediaMime(path: string): string | null {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return null;
+}
+
+async function readPptxMediaDataUrl(zip: JSZip, targetPath: string): Promise<string | null> {
+  const normalized = targetPath.replace(/^\/+/, '');
+  const entry = zip.files[normalized] || zip.files[`ppt/${normalized.replace(/^\.\.\//, '')}`];
+  if (!entry) return null;
+  const mime = resolvePptxMediaMime(entry.name);
+  if (!mime) return null;
+  try {
+    const base64 = await entry.async('base64');
+    const url = `data:${mime};base64,${base64}`;
+    return sanitizeSafeImageUrl(url) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function extractPptxContent(file: File): Promise<{
+  slides: ExtractedSlide[];
+  detectedBrandColor: string;
+  detectedSecondaryColor: string;
+  detectedLogos: string[];
+}> {
   const buffer = await file.arrayBuffer();
   const zip = await JSZip.loadAsync(buffer);
+
+  // Couleurs du thème PowerPoint si présentes
+  let detectedBrandColor = '#00afa9';
+  let detectedSecondaryColor = '#096475';
+  const themeEntry = zip.files['ppt/theme/theme1.xml'];
+  if (themeEntry) {
+    try {
+      const themeXml = await themeEntry.async('text');
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(themeXml, 'application/xml');
+      const getClr = (tag: string): string | null => {
+        const node = Array.from(doc.getElementsByTagName('*')).find((el) => el.localName === tag);
+        const srgb = node?.getElementsByTagName('*');
+        if (!srgb) return null;
+        for (const el of Array.from(srgb)) {
+          if (el.localName === 'srgbClr') {
+            const val = el.getAttribute('val');
+            if (val && /^[0-9a-fA-F]{6}$/.test(val)) return `#${val.toLowerCase()}`;
+          }
+        }
+        return null;
+      };
+      const accent1 = getClr('accent1');
+      const accent2 = getClr('accent2') || getClr('dk1');
+      if (accent1) detectedBrandColor = accent1;
+      if (accent2 && accent2 !== accent1) detectedSecondaryColor = accent2;
+      else detectedSecondaryColor = darkenHex(detectedBrandColor, 0.7);
+    } catch {
+      // ignore
+    }
+  }
+
+  // Logos depuis le slideMaster
+  const detectedLogos: string[] = [];
+  const masterRelFiles = Object.keys(zip.files).filter((n) =>
+    /^ppt\/slideMasters\/_rels\/slideMaster\d+\.xml\.rels$/i.test(n)
+  );
+  for (const relPath of masterRelFiles) {
+    try {
+      const relXml = await zip.files[relPath].async('text');
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(relXml, 'application/xml');
+      const rels = Array.from(doc.getElementsByTagName('Relationship'));
+      for (const rel of rels) {
+        const target = rel.getAttribute('Target') || '';
+        if (target.includes('../media/')) {
+          const mediaPath = `ppt/${target.replace(/^\.\.\//, '')}`;
+          const dataUrl = await readPptxMediaDataUrl(zip, mediaPath);
+          if (dataUrl && !detectedLogos.includes(dataUrl) && detectedLogos.length < 3) {
+            detectedLogos.push(dataUrl);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   const slideFiles = Object.keys(zip.files)
     .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
@@ -220,35 +733,75 @@ async function extractPptxSlides(file: File): Promise<ExtractedSlide[]> {
     const notesPath = `ppt/notesSlides/notesSlide${slideNum}.xml`;
     if (zip.files[notesPath]) {
       const notesXml = await zip.files[notesPath].async('text');
-      const notesParas = extractXmlParagraphs(notesXml).filter(
-        (n) => !/^\d+$/.test(n)
-      );
+      const notesParas = extractXmlParagraphs(notesXml).filter((n) => !/^\d+$/.test(n));
       notesText = notesParas.join(' ');
     }
 
-    const { title, points } = normalizePoints(paragraphs);
+    const slideImages: string[] = [];
+    const slideRelPath = `ppt/slides/_rels/slide${slideNum}.xml.rels`;
+    if (zip.files[slideRelPath]) {
+      try {
+        const relXml = await zip.files[slideRelPath].async('text');
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(relXml, 'application/xml');
+        const rels = Array.from(doc.getElementsByTagName('Relationship'));
+        for (const rel of rels) {
+          const target = rel.getAttribute('Target') || '';
+          if (target.includes('../media/') && slideImages.length < 3) {
+            const mediaPath = `ppt/${target.replace(/^\.\.\//, '')}`;
+            const dataUrl = await readPptxMediaDataUrl(zip, mediaPath);
+            if (dataUrl) {
+              slideImages.push(dataUrl);
+              if (i === 0 && detectedLogos.length < 3 && !detectedLogos.includes(dataUrl)) {
+                detectedLogos.push(dataUrl);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const { title, points, rawText } = buildCompletePageStructure(
+      paragraphs,
+      `Diapositive ${i + 1}`
+    );
+
+    const combinedText = [rawText, notesText].filter(Boolean).join('\n');
     slides.push({
       index: i + 1,
-      title: title === 'Section sans texte' ? `Diapositive ${i + 1}` : title,
+      title: title || `Diapositive ${i + 1}`,
       points:
         points.length > 0
           ? points
           : notesText
           ? [notesText]
-          : ['Support de présentation Connecteo.'],
+          : ['Support de présentation.'],
+      rawText: combinedText,
+      wordCount: countWords(combinedText),
       notes: notesText || undefined,
+      embeddedImages: slideImages.length > 0 ? slideImages : undefined,
     });
   }
 
-  return slides;
+  return {
+    slides,
+    detectedBrandColor,
+    detectedSecondaryColor,
+    detectedLogos,
+  };
 }
 
-async function extractLegacyPptSlides(file: File): Promise<ExtractedSlide[]> {
-  // Tente d'abord au cas où un .ppt serait en réalité un conteneur OOXML
+async function extractLegacyPptSlides(file: File): Promise<{
+  slides: ExtractedSlide[];
+  detectedBrandColor: string;
+  detectedSecondaryColor: string;
+  detectedLogos: string[];
+}> {
   try {
-    return await extractPptxSlides(file);
+    return await extractPptxContent(file);
   } catch {
-    // Pour l'ancien format binaire .ppt (OLE2), extrait les segments texte lisibles
     const buffer = await file.arrayBuffer();
     const bytes = new Uint8Array(buffer);
     const decoder = new TextDecoder('utf-8', { fatal: false });
@@ -257,9 +810,14 @@ async function extractLegacyPptSlides(file: File): Promise<ExtractedSlide[]> {
       .replace(/[^\x20-\x7E\u00C0-\u017F\n]/g, ' ')
       .split(/\s{3,}|\n+/)
       .map((s) => s.trim())
-      .filter((s) => s.length >= 12 && /[a-zA-ZÀ-ÿ]{3,}/.test(s) && !/(Microsoft|PowerPoint|Root Entry|Arial|Calibri)/i.test(s));
+      .filter(
+        (s) =>
+          s.length >= 4 &&
+          /[a-zA-ZÀ-ÿ0-9]{2,}/.test(s) &&
+          !/(Microsoft|PowerPoint|Root Entry|Arial|Calibri)/i.test(s)
+      );
 
-    const unique = Array.from(new Set(cleaned)).slice(0, 60);
+    const unique = Array.from(new Set(cleaned));
     if (unique.length === 0) {
       throw new Error(
         'Ce fichier .ppt binaire est protégé ou ne contient pas de texte extractible. Enregistrez-le en .pptx ou .pdf depuis PowerPoint.'
@@ -267,15 +825,23 @@ async function extractLegacyPptSlides(file: File): Promise<ExtractedSlide[]> {
     }
 
     const slides: ExtractedSlide[] = [];
-    for (let i = 0; i < unique.length; i += 4) {
-      const chunk = unique.slice(i, i + 4);
+    for (let i = 0; i < unique.length; i += 6) {
+      const chunk = unique.slice(i, i + 6);
+      const rawText = chunk.join('\n');
       slides.push({
         index: slides.length + 1,
-        title: chunk[0].slice(0, 80),
+        title: chunk[0].slice(0, 90),
         points: chunk.slice(1).length > 0 ? chunk.slice(1) : [chunk[0]],
+        rawText,
+        wordCount: countWords(rawText),
       });
     }
-    return slides;
+    return {
+      slides,
+      detectedBrandColor: '#00afa9',
+      detectedSecondaryColor: '#096475',
+      detectedLogos: [],
+    };
   }
 }
 
@@ -287,53 +853,52 @@ export function generateQuizProposals(
     (s) =>
       s.title &&
       s.points.length > 0 &&
-      !s.points[0].startsWith('Contenu visuel') &&
+      !s.points[0].startsWith('Page visuelle sans texte') &&
       !s.points[0].startsWith('Support de présentation')
   );
 
   const questions: QuizQuestion[] = [];
   const allTitles = usable.map((s) => s.title).filter((t) => t.length > 4);
-  const allPoints = usable.flatMap((s) => s.points).filter((p) => p.length > 15 && p.length < 150);
+  const allPoints = usable
+    .flatMap((s) => s.points)
+    .filter((p) => p.length > 18 && p.length < 160);
 
-  // 1. Questions d'association concept / chapitre à partir des slides riches
   usable.forEach((slide, idx) => {
     if (questions.length >= 5) return;
-    const candidatePoint = slide.points.find((p) => p.length >= 18 && p.length <= 150);
+    const candidatePoint = slide.points.find((p) => p.length >= 18 && p.length <= 160);
     if (!candidatePoint) return;
 
     const otherTitles = allTitles.filter((t) => t !== slide.title);
-    const otherPoints = allPoints.filter((p) => p !== candidatePoint && !slide.points.includes(p));
+    const otherPoints = allPoints.filter(
+      (p) => p !== candidatePoint && !slide.points.includes(p)
+    );
 
     if (idx % 2 === 0 && otherPoints.length >= 2) {
       const distractors = otherPoints.slice(0, 2);
-      const options = [
-        candidatePoint,
-        ...distractors,
-        'Aucune de ces affirmations ne figure dans le module',
-      ];
       questions.push({
         type: 'qcm_single',
-        question: `Selon le module « ${slide.title} », quel point clé est exact ?`,
-        options,
+        question: `Selon la section « ${slide.title} », quel élément est exact ?`,
+        options: [
+          candidatePoint,
+          ...distractors,
+          'Aucune de ces affirmations ne figure dans le support',
+        ],
         correct: 0,
       });
     } else if (otherTitles.length >= 2) {
       const distractors = otherTitles.slice(0, 2);
-      const options = [
-        slide.title,
-        ...distractors,
-        'Introduction générale hors programme',
-      ];
       questions.push({
         type: 'qcm_single',
-        question: `Dans quelle section du cours aborde-t-on : « ${candidatePoint.slice(0, 95)}${candidatePoint.length > 95 ? '...' : ''} » ?`,
-        options,
+        question: `À quelle page ou section appartient l'information suivante : « ${candidatePoint.slice(
+          0,
+          100
+        )}${candidatePoint.length > 100 ? '...' : ''} » ?`,
+        options: [slide.title, ...distractors, 'Annexe hors programme'],
         correct: 0,
       });
     }
   });
 
-  // Complète jusqu'à 3 questions minimum pour garantir une vraie validation par score (%)
   if (questions.length < 3 && usable.length > 0) {
     const themesFromSlides = usable.slice(0, 3).map((s) => s.title);
     questions.push({
@@ -342,7 +907,7 @@ export function generateQuizProposals(
       options: [
         `Maîtriser les notions clés : ${themesFromSlides.join(', ')}`,
         'Archiver uniquement les documents sans mise en pratique',
-        'Ignorer les procédures de suivi opérationnel',
+        'Ignorer les procédures opérationnelles décrites',
       ],
       correct: 0,
     });
@@ -351,10 +916,10 @@ export function generateQuizProposals(
   if (questions.length < 3) {
     questions.push({
       type: 'qcm_single',
-      question: `Avez-vous pris connaissance de l'ensemble des ${slides.length} étape(s) de ce support ?`,
+      question: `Avez-vous consulté l'intégralité des ${slides.length} page(s) de ce support ?`,
       options: [
-        'Oui, tous les points clés et bonnes pratiques ont été assimilés',
-        'Non, lecture partielle uniquement',
+        'Oui, chaque page et l’ensemble du contenu ont été assimilés',
+        'Non, consultation partielle uniquement',
       ],
       correct: 0,
     });
@@ -368,20 +933,28 @@ export async function parsePresentationOrPdf(
 ): Promise<ExtractedDocumentCourse> {
   const lowerName = file.name.toLowerCase();
   let sourceType: 'pdf' | 'pptx' | 'ppt' = 'pdf';
-  let slides: ExtractedSlide[] = [];
+  let result: {
+    slides: ExtractedSlide[];
+    detectedBrandColor: string;
+    detectedSecondaryColor: string;
+    detectedLogos: string[];
+  };
 
   if (lowerName.endsWith('.pdf')) {
     sourceType = 'pdf';
-    slides = await extractPdfSlides(file);
+    result = await extractPdfContent(file);
   } else if (lowerName.endsWith('.pptx')) {
     sourceType = 'pptx';
-    slides = await extractPptxSlides(file);
+    result = await extractPptxContent(file);
   } else if (lowerName.endsWith('.ppt')) {
     sourceType = 'ppt';
-    slides = await extractLegacyPptSlides(file);
+    result = await extractLegacyPptSlides(file);
   } else {
     throw new Error('Format non supporté. Importez un fichier .pdf, .pptx ou .ppt.');
   }
+
+  const { slides, detectedBrandColor, detectedSecondaryColor, detectedLogos } = result;
+  const totalWords = slides.reduce((acc, s) => acc + (s.wordCount || 0), 0);
 
   const fileFallbackTitle = cleanFileNameToTitle(file.name) || 'Formation Connecteo';
   const firstMeaningfulTitle =
@@ -392,9 +965,7 @@ export async function parsePresentationOrPdf(
   const suggestedTitle =
     firstMeaningfulTitle.length <= 75 ? firstMeaningfulTitle : fileFallbackTitle;
 
-  const fullText = slides
-    .map((s) => `${s.title} ${s.points.join(' ')}`)
-    .join(' ');
+  const fullText = slides.map((s) => `${s.title} ${s.rawText}`).join(' ');
   const suggestedTheme = detectThemeFromContent(`${suggestedTitle} ${fullText}`);
 
   const firstSummaryPoints = slides
@@ -406,12 +977,12 @@ export async function parsePresentationOrPdf(
   const suggestedDescription =
     firstSummaryPoints.length > 0
       ? firstSummaryPoints.join(' — ').slice(0, 220)
-      : `Formation interactive issue de ${file.name} (${slides.length} chapitres) avec quiz de validation.`;
+      : `Support interactif complet issu de ${file.name} (${slides.length} page(s), ${totalWords} mots).`;
 
   const suggestedSyllabus = slides
     .map((s) => s.title)
-    .filter((t) => Boolean(t))
-    .slice(0, 8);
+    .filter(Boolean)
+    .slice(0, 10);
 
   const suggestedDuree = estimateCourseDuration(slides.length);
   const proposedQuiz = generateQuizProposals(slides, suggestedTitle);
@@ -424,6 +995,10 @@ export async function parsePresentationOrPdf(
     suggestedTheme,
     suggestedDuree,
     suggestedSyllabus,
+    totalWords,
+    detectedBrandColor,
+    detectedSecondaryColor,
+    detectedLogos,
     slides,
     proposedQuiz,
   };
@@ -437,6 +1012,10 @@ export function buildInteractiveCourseHtml(params: {
   duree: string;
   accentColor: string;
   format: InteractiveFormat;
+  brandMode?: CourseBrandMode;
+  brandSecondaryColor?: string;
+  logos?: string[];
+  includeLogos?: boolean;
   slides: ExtractedSlide[];
   quiz: QuizQuestion[];
 }): string {
@@ -448,18 +1027,52 @@ export function buildInteractiveCourseHtml(params: {
     duree,
     accentColor,
     format,
+    brandMode = 'original',
+    brandSecondaryColor = '#096475',
+    logos = [],
+    includeLogos = true,
     slides,
     quiz,
   } = params;
 
-  const safeColor = /^#[0-9a-fA-F]{6}$/.test(accentColor) ? accentColor : '#00afa9';
+  const isOriginalBrand = brandMode === 'original';
+  const safePrimary =
+    /^#[0-9a-fA-F]{6}$/.test(accentColor)
+      ? accentColor
+      : '#00afa9';
+  const safeSecondary =
+    isOriginalBrand && /^#[0-9a-fA-F]{6}$/.test(brandSecondaryColor)
+      ? brandSecondaryColor
+      : isOriginalBrand
+      ? darkenHex(safePrimary, 0.72)
+      : '#096475';
+
+  const safeLogos = (isOriginalBrand || includeLogos)
+    ? logos.map((l) => sanitizeSafeImageUrl(l)).filter((l): l is string => Boolean(l))
+    : [];
+
   const payloadJson = safeJsonForInlineScript({
     format,
+    brandMode,
+    logos: safeLogos,
     slides: slides.map((s) => ({
       index: s.index,
       title: s.title,
       points: s.points,
+      rawText: s.rawText,
+      wordCount: s.wordCount,
       notes: s.notes || '',
+      pageImageDataUrl: isOriginalBrand || Boolean(s.pageImageDataUrl)
+        ? sanitizeSafeImageUrl(s.pageImageDataUrl)
+        : undefined,
+      pageWidth: s.pageWidth || 900,
+      pageHeight: s.pageHeight || 600,
+      textOverlay: s.textOverlay || [],
+      embeddedImages: (isOriginalBrand || includeLogos)
+        ? (s.embeddedImages || [])
+            .map((im) => sanitizeSafeImageUrl(im))
+            .filter((im): im is string => Boolean(im))
+        : [],
     })),
     quiz: quiz.map((q) => ({
       type: q.type,
@@ -476,6 +1089,20 @@ export function buildInteractiveCourseHtml(params: {
       ? 'Parcours par modules'
       : 'Fiches mémo interactives';
 
+  const brandBadgeLabel = isOriginalBrand
+    ? 'Charte & logos du document conservés'
+    : 'Connecteo Learning';
+
+  const logosHeaderHtml =
+    safeLogos.length > 0
+      ? `<div class="hero-logos">${safeLogos
+          .map(
+            (src, idx) =>
+              `<img src="${src}" alt="Logo document ${idx + 1}" class="hero-logo-img" />`
+          )
+          .join('')}</div>`
+      : '';
+
   return `<!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -486,21 +1113,21 @@ export function buildInteractiveCourseHtml(params: {
   <meta name="course:theme" content="${escapeHtml(theme)}" />
   <meta name="course:niveau" content="${niveau}" />
   <meta name="course:duree" content="${escapeHtml(duree)}" />
-  <meta name="course:color" content="${safeColor}" />
-  <meta name="course:syllabus" content="${escapeHtml(slides.map((s) => s.title).slice(0, 8).join(' | '))}" />
+  <meta name="course:color" content="${safePrimary}" />
+  <meta name="course:syllabus" content="${escapeHtml(slides.map((s) => s.title).slice(0, 10).join(' | '))}" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --primary: ${safeColor};
-      --primary-dark: #087d7a;
-      --sapphire: #096475;
+      --primary: ${safePrimary};
+      --primary-dark: ${safeSecondary};
+      --sapphire: ${safeSecondary};
       --ink: #172b36;
-      --muted: #66757a;
+      --muted: #5d6c71;
       --bg: #f6f9fa;
       --line: #e5ecee;
-      --pale: #e8f8f6;
+      --pale: rgba(0, 175, 169, 0.08);
     }
     * { box-sizing: border-box; }
     body {
@@ -508,46 +1135,67 @@ export function buildInteractiveCourseHtml(params: {
       font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
       background: var(--bg);
       color: var(--ink);
-      line-height: 1.55;
+      line-height: 1.58;
     }
     h1, h2, h3 {
       font-family: 'Manrope', system-ui, sans-serif;
       margin: 0;
     }
     .shell {
-      max-width: 1080px;
+      max-width: 1120px;
       margin: 0 auto;
-      padding: 28px 20px 56px;
+      padding: 24px 18px 56px;
     }
     .hero {
-      background: linear-gradient(135deg, var(--primary), #096475);
+      background: linear-gradient(135deg, var(--primary), var(--primary-dark));
       color: #fff;
       border-radius: 16px;
-      padding: 28px 32px;
-      margin-bottom: 22px;
-      box-shadow: 0 10px 30px rgba(9, 100, 117, 0.14);
+      padding: 24px 28px;
+      margin-bottom: 20px;
+      box-shadow: 0 10px 30px rgba(23, 43, 54, 0.14);
+    }
+    .hero-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .hero-logos {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .hero-logo-img {
+      max-height: 44px;
+      max-width: 160px;
+      object-fit: contain;
+      background: rgba(255,255,255,0.95);
+      border-radius: 8px;
+      padding: 5px 8px;
     }
     .hero-meta {
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 700;
-      opacity: 0.9;
+      opacity: 0.92;
       letter-spacing: 0.4px;
-      margin-bottom: 8px;
+      margin-bottom: 6px;
     }
     .hero h1 {
-      font-size: 26px;
+      font-size: 24px;
       font-weight: 800;
-      letter-spacing: -0.4px;
+      letter-spacing: -0.35px;
     }
     .hero p {
-      margin: 10px 0 0;
-      font-size: 14px;
-      opacity: 0.94;
-      max-width: 760px;
+      margin: 8px 0 0;
+      font-size: 13.5px;
+      opacity: 0.95;
+      max-width: 780px;
     }
     .progress-bar-wrap {
-      margin-top: 18px;
-      background: rgba(255,255,255,0.22);
+      margin-top: 16px;
+      background: rgba(255,255,255,0.24);
       border-radius: 999px;
       height: 8px;
       overflow: hidden;
@@ -560,7 +1208,7 @@ export function buildInteractiveCourseHtml(params: {
       transition: width 220ms ease;
     }
     .progress-label {
-      margin-top: 8px;
+      margin-top: 7px;
       display: flex;
       justify-content: space-between;
       font-size: 12px;
@@ -573,68 +1221,51 @@ export function buildInteractiveCourseHtml(params: {
       border: 1px solid var(--line);
       border-radius: 14px;
       box-shadow: 0 6px 24px rgba(23, 43, 54, 0.04);
-      padding: 24px;
+      padding: 22px;
     }
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 8px;
-      height: 40px;
-      padding: 0 18px;
+      gap: 7px;
+      height: 38px;
+      padding: 0 16px;
       border-radius: 9px;
       font-family: inherit;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 700;
       border: 1px solid transparent;
       cursor: pointer;
-      transition: background 150ms ease, border-color 150ms ease;
+      transition: opacity 150ms ease, background 150ms ease, border-color 150ms ease;
       white-space: nowrap;
     }
-    .btn-primary {
-      background: var(--primary);
-      color: #fff;
-    }
-    .btn-primary:hover { background: var(--primary-dark); }
-    .btn-secondary {
-      background: #fff;
-      border-color: var(--line);
-      color: var(--ink);
-    }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { opacity: 0.92; }
+    .btn-secondary { background: #fff; border-color: var(--line); color: var(--ink); }
     .btn-secondary:hover { background: var(--bg); }
-    .btn-soft {
-      background: var(--pale);
-      border-color: #cde9e6;
-      color: var(--primary-dark);
-    }
-    .btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
+    .btn-soft { background: #eef6f6; border-color: #cfe4e2; color: var(--primary-dark); }
+    .btn-soft:hover { background: #e2f1f0; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .tabs-layout {
       display: grid;
-      grid-template-columns: 280px 1fr;
-      gap: 20px;
+      grid-template-columns: 270px 1fr;
+      gap: 18px;
       align-items: start;
     }
-    @media (max-width: 820px) {
+    @media (max-width: 860px) {
       .tabs-layout { grid-template-columns: 1fr; }
     }
-    .nav-list {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
+    .nav-list { display: flex; flex-direction: column; gap: 5px; max-height: 540px; overflow-y: auto; }
     .nav-btn {
       width: 100%;
       text-align: left;
-      padding: 10px 12px;
-      border-radius: 9px;
+      padding: 9px 11px;
+      border-radius: 8px;
       border: 1px solid transparent;
       background: transparent;
       color: var(--muted);
       font-family: inherit;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
       display: flex;
@@ -643,44 +1274,103 @@ export function buildInteractiveCourseHtml(params: {
       gap: 8px;
     }
     .nav-btn.active {
-      background: var(--pale);
+      background: #eef7f7;
       color: var(--primary-dark);
       border-color: #c8eae7;
     }
-    .nav-btn:hover:not(.active) {
-      background: #f8fbfb;
-      color: var(--ink);
-    }
-    .check-mark {
-      font-size: 12px;
-      font-weight: 800;
-      color: #16a34a;
-    }
+    .nav-btn:hover:not(.active) { background: #f8fbfb; color: var(--ink); }
+    .check-mark { font-size: 12px; font-weight: 800; color: #16a34a; }
     .slide-kicker {
       font-size: 11px;
       font-weight: 700;
       text-transform: uppercase;
       letter-spacing: 0.8px;
       color: var(--primary-dark);
-      margin-bottom: 6px;
+      margin-bottom: 5px;
     }
     .slide-title {
-      font-size: 21px;
+      font-size: 20px;
       font-weight: 800;
       color: var(--ink);
+      margin-bottom: 12px;
+    }
+    .toolbar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
       margin-bottom: 14px;
     }
-    .points-list {
-      margin: 0;
-      padding-left: 20px;
-      display: grid;
-      gap: 10px;
-      color: #324650;
-      font-size: 14.5px;
+    .pdf-page-sheet {
+      position: relative;
+      width: 100%;
+      max-width: 920px;
+      margin: 0 auto 14px;
+      border: 1px solid #d7e2e4;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #fff;
+      box-shadow: 0 4px 18px rgba(23, 43, 54, 0.08);
+    }
+    .pdf-page-sheet img {
+      display: block;
+      width: 100%;
+      height: auto;
+      pointer-events: none;
+      user-select: none;
+    }
+    .pdf-text-layer {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      user-select: text;
+      -webkit-user-select: text;
+      cursor: text;
+    }
+    .pdf-text-layer text {
+      fill: transparent;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .pdf-text-layer text::selection {
+      background: rgba(0, 175, 169, 0.32);
+      fill: transparent;
+    }
+    .fulltext-box {
+      margin-top: 12px;
+      padding: 16px 18px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: #fbfdfd;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .fulltext-line {
+      margin: 0 0 8px;
+      font-size: 14px;
+      color: #263942;
+      line-height: 1.62;
+    }
+    .fulltext-line:last-child { margin-bottom: 0; }
+    .slide-media-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .slide-media-img {
+      max-height: 220px;
+      max-width: 100%;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: #fff;
+      object-fit: contain;
     }
     .notes-box {
-      margin-top: 18px;
-      padding: 14px 16px;
+      margin-top: 14px;
+      padding: 12px 15px;
       border-radius: 10px;
       background: #f8fbfb;
       border: 1px solid var(--line);
@@ -696,12 +1386,12 @@ export function buildInteractiveCourseHtml(params: {
     }
     .acc-trigger {
       width: 100%;
-      padding: 16px 20px;
+      padding: 15px 18px;
       background: #fff;
       border: 0;
       text-align: left;
       font-family: 'Manrope', sans-serif;
-      font-size: 15px;
+      font-size: 14.5px;
       font-weight: 700;
       color: var(--ink);
       cursor: pointer;
@@ -711,38 +1401,27 @@ export function buildInteractiveCourseHtml(params: {
       gap: 12px;
     }
     .acc-trigger:hover { background: #f8fbfb; }
-    .acc-body {
-      padding: 0 20px 18px;
-      border-top: 1px solid #f0f4f5;
-    }
-    .quiz-section {
-      margin-top: 24px;
-    }
+    .acc-body { padding: 4px 18px 18px; border-top: 1px solid #f0f4f5; }
+    .quiz-section { margin-top: 22px; }
     .quiz-card {
-      padding: 18px;
+      padding: 16px;
       border: 1px solid var(--line);
       border-radius: 12px;
       background: #fbfdfd;
-      margin-bottom: 14px;
-    }
-    .quiz-q {
-      font-weight: 700;
-      font-size: 14.5px;
       margin-bottom: 12px;
-      color: var(--ink);
     }
+    .quiz-q { font-weight: 700; font-size: 14px; margin-bottom: 10px; color: var(--ink); }
     .quiz-opt {
       display: flex;
       align-items: flex-start;
       gap: 10px;
-      padding: 10px 12px;
+      padding: 9px 12px;
       border-radius: 9px;
       border: 1px solid var(--line);
       background: #fff;
-      margin-bottom: 8px;
+      margin-bottom: 7px;
       cursor: pointer;
       font-size: 13.5px;
-      transition: border-color 140ms ease, background 140ms ease;
     }
     .quiz-opt:hover { border-color: var(--primary); background: #f5fbfb; }
     .quiz-opt input { margin-top: 3px; accent-color: var(--primary); }
@@ -751,7 +1430,7 @@ export function buildInteractiveCourseHtml(params: {
       padding: 16px 20px;
       border-radius: 12px;
       border: 1px solid #bce5e2;
-      background: var(--pale);
+      background: #eef7f7;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -772,8 +1451,13 @@ export function buildInteractiveCourseHtml(params: {
 <body>
   <div class="shell">
     <header class="hero">
-      <div class="hero-meta">CONNECTEO LEARNING · ${escapeHtml(theme)} · Niveau ${niveau} · ${escapeHtml(duree)} · ${escapeHtml(formatLabel)}</div>
-      <h1>${escapeHtml(title)}</h1>
+      <div class="hero-top">
+        <div style="flex:1;min-width:240px;">
+          <div class="hero-meta">${escapeHtml(brandBadgeLabel)} · ${escapeHtml(theme)} · Niveau ${niveau} · ${escapeHtml(duree)} · ${escapeHtml(formatLabel)}</div>
+          <h1>${escapeHtml(title)}</h1>
+        </div>
+        ${logosHeaderHtml}
+      </div>
       <p>${escapeHtml(description)}</p>
       <div class="progress-bar-wrap">
         <div class="progress-bar-fill" id="progress-fill"></div>
@@ -793,7 +1477,10 @@ export function buildInteractiveCourseHtml(params: {
     const COURSE_DATA = ${payloadJson};
     const visited = new Set([0]);
     let currentIndex = 0;
-    let openAccordions = new Set([0]);
+    const openAccordions = new Set([0]);
+    const showTranscriptMap = {};
+    const showPdfPreviewMap = {};
+    const copiedState = {};
     const userAnswers = {};
     let lastQuizScore = null;
 
@@ -810,81 +1497,323 @@ export function buildInteractiveCourseHtml(params: {
       document.getElementById('progress-fill').style.width = pct + '%';
       document.getElementById('progress-pct').textContent = pct + '%';
       document.getElementById('progress-text').textContent =
-        visited.size + ' / ' + COURSE_DATA.slides.length + ' chapitre(s) consulté(s)' +
+        visited.size + ' / ' + COURSE_DATA.slides.length + ' page(s) consultée(s)' +
         (lastQuizScore !== null ? ' · Quiz validé (' + lastQuizScore + '%)' : '');
     }
 
-    function renderSlideContent(slide) {
-      const pts = (slide.points || []).map((p) => '<li>' + escapeDom(p) + '</li>').join('');
-      const notes = slide.notes
-        ? '<div class="notes-box"><strong>Points de repère formateur :</strong> ' + escapeDom(slide.notes) + '</div>'
-        : '';
-      return '<div class="slide-kicker">Chapitre ' + slide.index + ' / ' + COURSE_DATA.slides.length + '</div>' +
-        '<h2 class="slide-title">' + escapeDom(slide.title) + '</h2>' +
-        '<ul class="points-list">' + pts + '</ul>' + notes;
+    function buildSlideDom(slide, idx) {
+      const wrap = document.createElement('div');
+
+      const kicker = document.createElement('div');
+      kicker.className = 'slide-kicker';
+      kicker.textContent = 'Page ' + slide.index + ' / ' + COURSE_DATA.slides.length + (slide.wordCount ? ' · ' + slide.wordCount + ' mots' : '');
+      wrap.appendChild(kicker);
+
+      const h2 = document.createElement('h2');
+      h2.className = 'slide-title';
+      h2.textContent = slide.title || ('Page ' + slide.index);
+      wrap.appendChild(h2);
+
+      // Barre d'outils (copier tout le texte / basculer texte ou aperçu PDF)
+      const toolbar = document.createElement('div');
+      toolbar.className = 'toolbar-row';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn btn-soft';
+      copyBtn.textContent = copiedState[idx] ? 'Texte de la page copié ✓' : 'Copier tout le texte de cette page';
+      copyBtn.onclick = function () { copyPageText(idx); };
+      toolbar.appendChild(copyBtn);
+
+      if (slide.pageImageDataUrl) {
+        if (COURSE_DATA.brandMode === 'original') {
+          const toggleTextBtn = document.createElement('button');
+          toggleTextBtn.type = 'button';
+          toggleTextBtn.className = 'btn btn-secondary';
+          toggleTextBtn.textContent = showTranscriptMap[idx]
+            ? 'Masquer la transcription texte'
+            : 'Afficher le texte intégral (' + (slide.wordCount || 0) + ' mots)';
+          toggleTextBtn.onclick = function () {
+            showTranscriptMap[idx] = !showTranscriptMap[idx];
+            renderStage();
+          };
+          toolbar.appendChild(toggleTextBtn);
+        } else {
+          const toggleImgBtn = document.createElement('button');
+          toggleImgBtn.type = 'button';
+          toggleImgBtn.className = 'btn btn-secondary';
+          toggleImgBtn.textContent = showPdfPreviewMap[idx]
+            ? 'Masquer la page PDF originale'
+            : 'Voir la page PDF originale (logos & mise en page)';
+          toggleImgBtn.onclick = function () {
+            showPdfPreviewMap[idx] = !showPdfPreviewMap[idx];
+            renderStage();
+          };
+          toolbar.appendChild(toggleImgBtn);
+        }
+      }
+      wrap.appendChild(toolbar);
+
+      // Affichage PDF fidèle + calque texte SVG copiable mot à mot
+      const shouldShowVisualPdf = Boolean(
+        slide.pageImageDataUrl &&
+        (COURSE_DATA.brandMode === 'original' || showPdfPreviewMap[idx])
+      );
+
+      if (shouldShowVisualPdf) {
+        const sheet = document.createElement('div');
+        sheet.className = 'pdf-page-sheet';
+
+        const img = document.createElement('img');
+        img.src = slide.pageImageDataUrl;
+        img.alt = 'Page ' + slide.index;
+        sheet.appendChild(img);
+
+        if (Array.isArray(slide.textOverlay) && slide.textOverlay.length > 0) {
+          const svgNS = 'http://www.w3.org/2000/svg';
+          const svg = document.createElementNS(svgNS, 'svg');
+          svg.setAttribute('viewBox', '0 0 ' + (slide.pageWidth || 900) + ' ' + (slide.pageHeight || 600));
+          svg.setAttribute('class', 'pdf-text-layer');
+
+          slide.textOverlay.forEach(function (item) {
+            const textEl = document.createElementNS(svgNS, 'text');
+            textEl.setAttribute('x', String(item.x));
+            textEl.setAttribute('y', String(item.y));
+            textEl.setAttribute('font-size', String(item.fs));
+            if (item.w > 1) {
+              textEl.setAttribute('textLength', String(item.w));
+              textEl.setAttribute('lengthAdjust', 'spacingAndGlyphs');
+            }
+            if (item.angle) {
+              textEl.setAttribute('transform', 'rotate(' + item.angle + ' ' + item.x + ' ' + item.y + ')');
+            }
+            textEl.style.fontFamily = 'sans-serif';
+            textEl.textContent = item.text;
+            svg.appendChild(textEl);
+          });
+          sheet.appendChild(svg);
+        }
+
+        wrap.appendChild(sheet);
+      }
+
+      // Images extraites des slides PowerPoint si présentes
+      if (Array.isArray(slide.embeddedImages) && slide.embeddedImages.length > 0) {
+        const mediaGrid = document.createElement('div');
+        mediaGrid.className = 'slide-media-grid';
+        slide.embeddedImages.forEach(function (src, imIdx) {
+          const im = document.createElement('img');
+          im.src = src;
+          im.alt = 'Visuel diapositive ' + slide.index + ' - ' + (imIdx + 1);
+          im.className = 'slide-media-img';
+          mediaGrid.appendChild(im);
+        });
+        wrap.appendChild(mediaGrid);
+      }
+
+      // Contenu texte 100% intégral (toujours visible en mode Connecteo / PPT, ou dépliable en mode PDF Original)
+      const shouldShowFullText =
+        !slide.pageImageDataUrl ||
+        COURSE_DATA.brandMode !== 'original' ||
+        Boolean(showTranscriptMap[idx]);
+
+      if (shouldShowFullText) {
+        const box = document.createElement('div');
+        box.className = 'fulltext-box';
+        const lines = (slide.rawText || '').split('\\n').filter(Boolean);
+        if (lines.length === 0) {
+          const p = document.createElement('p');
+          p.className = 'fulltext-line';
+          p.textContent = 'Page visuelle (aucun texte brut supplémentaire).';
+          box.appendChild(p);
+        } else {
+          lines.forEach(function (lineText) {
+            const p = document.createElement('p');
+            p.className = 'fulltext-line';
+            p.textContent = lineText;
+            box.appendChild(p);
+          });
+        }
+        wrap.appendChild(box);
+      }
+
+      if (slide.notes) {
+        const notes = document.createElement('div');
+        notes.className = 'notes-box';
+        const strong = document.createElement('strong');
+        strong.textContent = 'Notes du présentateur : ';
+        notes.appendChild(strong);
+        notes.appendChild(document.createTextNode(slide.notes));
+        wrap.appendChild(notes);
+      }
+
+      return wrap;
+    }
+
+    function copyPageText(idx) {
+      const slide = COURSE_DATA.slides[idx];
+      if (!slide) return;
+      const textToCopy = slide.rawText || ([slide.title].concat(slide.points || []).join('\\n'));
+      const done = function () {
+        copiedState[idx] = true;
+        renderStage();
+        setTimeout(function () {
+          copiedState[idx] = false;
+          renderStage();
+        }, 2000);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(textToCopy).then(done).catch(function () {
+          fallbackCopy(textToCopy);
+          done();
+        });
+      } else {
+        fallbackCopy(textToCopy);
+        done();
+      }
+    }
+
+    function fallbackCopy(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
     }
 
     function renderStage() {
       const stage = document.getElementById('course-stage');
+      stage.innerHTML = '';
       const slides = COURSE_DATA.slides;
+      if (!slides || slides.length === 0) return;
 
       if (COURSE_DATA.format === 'slides') {
-        const s = slides[currentIndex];
-        const prevDisabled = currentIndex === 0 ? 'disabled' : '';
-        const isLast = currentIndex === slides.length - 1;
-        stage.innerHTML =
-          '<div class="panel">' +
-            renderSlideContent(s) +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:24px;padding-top:18px;border-top:1px solid var(--line);flex-wrap:wrap;">' +
-              '<button type="button" class="btn btn-secondary" ' + prevDisabled + ' onclick="goSlide(' + (currentIndex - 1) + ')">← Précédent</button>' +
-              '<span style="font-size:12px;font-weight:700;color:var(--muted);">Diapositive ' + (currentIndex + 1) + ' sur ' + slides.length + '</span>' +
-              (isLast
-                ? '<button type="button" class="btn btn-primary" onclick="scrollToQuiz()">Passer au quiz de validation ↓</button>'
-                : '<button type="button" class="btn btn-primary" onclick="goSlide(' + (currentIndex + 1) + ')">Suivant →</button>') +
-            '</div>' +
-          '</div>';
-      } else if (COURSE_DATA.format === 'tabs') {
-        const s = slides[currentIndex];
-        const navHtml = slides.map((item, idx) => {
-          const isActive = idx === currentIndex;
-          const isSeen = visited.has(idx);
-          return '<button type="button" class="nav-btn ' + (isActive ? 'active' : '') + '" onclick="goSlide(' + idx + ')">' +
-            '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + (idx + 1) + '. ' + escapeDom(item.title) + '</span>' +
-            (isSeen ? '<span class="check-mark">✓</span>' : '') +
-          '</button>';
-        }).join('');
+        const panel = document.createElement('div');
+        panel.className = 'panel';
+        panel.appendChild(buildSlideDom(slides[currentIndex], currentIndex));
 
-        stage.innerHTML =
-          '<div class="tabs-layout">' +
-            '<aside class="panel" style="padding:14px;">' +
-              '<div class="slide-kicker" style="padding:4px 8px;">Sommaire du cours</div>' +
-              '<div class="nav-list">' + navHtml + '</div>' +
-            '</aside>' +
-            '<div class="panel">' +
-              renderSlideContent(s) +
-              '<div style="display:flex;justify-content:flex-end;gap:10px;margin-top:24px;padding-top:16px;border-top:1px solid var(--line);">' +
-                (currentIndex < slides.length - 1
-                  ? '<button type="button" class="btn btn-primary" onclick="goSlide(' + (currentIndex + 1) + ')">Module suivant →</button>'
-                  : '<button type="button" class="btn btn-primary" onclick="scrollToQuiz()">Accéder au quiz de validation ↓</button>') +
-              '</div>' +
-            '</div>' +
-          '</div>';
+        const footer = document.createElement('div');
+        footer.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:20px;padding-top:16px;border-top:1px solid var(--line);flex-wrap:wrap;';
+
+        const prevBtn = document.createElement('button');
+        prevBtn.type = 'button';
+        prevBtn.className = 'btn btn-secondary';
+        prevBtn.disabled = currentIndex === 0;
+        prevBtn.textContent = '← Précédent';
+        prevBtn.onclick = function () { goSlide(currentIndex - 1); };
+        footer.appendChild(prevBtn);
+
+        const counter = document.createElement('span');
+        counter.style.cssText = 'font-size:12px;font-weight:700;color:var(--muted);';
+        counter.textContent = 'Page ' + (currentIndex + 1) + ' sur ' + slides.length;
+        footer.appendChild(counter);
+
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'btn btn-primary';
+        if (currentIndex === slides.length - 1) {
+          nextBtn.textContent = 'Passer au quiz de validation ↓';
+          nextBtn.onclick = scrollToQuiz;
+        } else {
+          nextBtn.textContent = 'Suivant →';
+          nextBtn.onclick = function () { goSlide(currentIndex + 1); };
+        }
+        footer.appendChild(nextBtn);
+        panel.appendChild(footer);
+        stage.appendChild(panel);
+      } else if (COURSE_DATA.format === 'tabs') {
+        const layout = document.createElement('div');
+        layout.className = 'tabs-layout';
+
+        const aside = document.createElement('aside');
+        aside.className = 'panel';
+        aside.style.padding = '14px';
+        const kicker = document.createElement('div');
+        kicker.className = 'slide-kicker';
+        kicker.style.padding = '4px 8px';
+        kicker.textContent = 'Sommaire (' + slides.length + ' pages)';
+        aside.appendChild(kicker);
+
+        const navList = document.createElement('div');
+        navList.className = 'nav-list';
+        slides.forEach(function (item, idx) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'nav-btn' + (idx === currentIndex ? ' active' : '');
+          btn.onclick = function () { goSlide(idx); };
+
+          const lbl = document.createElement('span');
+          lbl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+          lbl.textContent = (idx + 1) + '. ' + (item.title || ('Page ' + (idx + 1)));
+          btn.appendChild(lbl);
+
+          if (visited.has(idx)) {
+            const chk = document.createElement('span');
+            chk.className = 'check-mark';
+            chk.textContent = '✓';
+            btn.appendChild(chk);
+          }
+          navList.appendChild(btn);
+        });
+        aside.appendChild(navList);
+        layout.appendChild(aside);
+
+        const panel = document.createElement('div');
+        panel.className = 'panel';
+        panel.appendChild(buildSlideDom(slides[currentIndex], currentIndex));
+
+        const footer = document.createElement('div');
+        footer.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;margin-top:20px;padding-top:16px;border-top:1px solid var(--line);';
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'btn btn-primary';
+        if (currentIndex < slides.length - 1) {
+          nextBtn.textContent = 'Page suivante →';
+          nextBtn.onclick = function () { goSlide(currentIndex + 1); };
+        } else {
+          nextBtn.textContent = 'Accéder au quiz de validation ↓';
+          nextBtn.onclick = scrollToQuiz;
+        }
+        footer.appendChild(nextBtn);
+        panel.appendChild(footer);
+        layout.appendChild(panel);
+        stage.appendChild(layout);
       } else {
-        // Format Accordéons & Fiches mémo
-        const accHtml = slides.map((item, idx) => {
+        const list = document.createElement('div');
+        slides.forEach(function (item, idx) {
           const isOpen = openAccordions.has(idx);
           const isSeen = visited.has(idx);
-          return '<div class="acc-item">' +
-            '<button type="button" class="acc-trigger" onclick="toggleAccordion(' + idx + ')">' +
-              '<span>' + (idx + 1) + '. ' + escapeDom(item.title) + '</span>' +
-              '<span style="font-size:12px;color:' + (isSeen ? '#16a34a' : 'var(--primary-dark)') + ';font-weight:700;">' +
-                (isOpen ? 'Réduire ▲' : (isSeen ? 'Lu ✓ · Ouvrir ▼' : 'Consulter ▼')) +
-              '</span>' +
-            '</button>' +
-            (isOpen ? '<div class="acc-body">' + renderSlideContent(item) + '</div>' : '') +
-          '</div>';
-        }).join('');
-        stage.innerHTML = '<div>' + accHtml + '</div>';
+
+          const acc = document.createElement('div');
+          acc.className = 'acc-item';
+
+          const trig = document.createElement('button');
+          trig.type = 'button';
+          trig.className = 'acc-trigger';
+          trig.onclick = function () { toggleAccordion(idx); };
+
+          const titleSpan = document.createElement('span');
+          titleSpan.textContent = (idx + 1) + '. ' + (item.title || ('Page ' + (idx + 1)));
+          trig.appendChild(titleSpan);
+
+          const stateSpan = document.createElement('span');
+          stateSpan.style.cssText = 'font-size:12px;font-weight:700;color:' + (isSeen ? '#16a34a' : 'var(--primary-dark)');
+          stateSpan.textContent = isOpen ? 'Réduire ▲' : (isSeen ? 'Lu ✓ · Ouvrir ▼' : 'Consulter ▼');
+          trig.appendChild(stateSpan);
+          acc.appendChild(trig);
+
+          if (isOpen) {
+            const body = document.createElement('div');
+            body.className = 'acc-body';
+            body.appendChild(buildSlideDom(item, idx));
+            acc.appendChild(body);
+          }
+          list.appendChild(acc);
+        });
+        stage.appendChild(list);
       }
 
       updateProgress();
