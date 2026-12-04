@@ -98,7 +98,7 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
     return () => window.removeEventListener('message', handleMessage);
   }, [isHtmlCourse, course.id, user.username]);
 
-  const validateQuiz = (mIdx: number) => {
+  const validateQuiz = async (mIdx: number) => {
     const mod = course.modules?.[mIdx];
     if (!mod || mod.type !== 'quiz' || !mod.questions) return;
 
@@ -132,7 +132,16 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
     });
 
     const percent = total > 0 ? Math.round((score / total) * 100) : 100;
-    setQuizResults((prev) => ({ ...prev, [mIdx]: { score, total, percent } }));
+    const nextResults = { ...quizResults, [mIdx]: { score, total, percent } };
+    setQuizResults(nextResults);
+
+    const allQuizValues = Object.values(nextResults);
+    const avgPercent =
+      allQuizValues.length > 0
+        ? Math.round(allQuizValues.reduce((acc, r) => acc + r.percent, 0) / allQuizValues.length)
+        : percent;
+
+    await persistCompletion(avgPercent);
   };
 
   const getFinalScore = () => {

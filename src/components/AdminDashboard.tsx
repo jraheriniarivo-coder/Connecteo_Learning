@@ -14,12 +14,16 @@ import {
   Award,
   Clock,
   ArrowRight,
+  FileSpreadsheet,
+  Timer,
+  Lock,
 } from 'lucide-react';
 import type {
   Course,
   EnrollmentGroup,
   Profile,
   ProgressRecord,
+  UserRole,
 } from '../types';
 import { UserModal } from './UserModal';
 import {
@@ -29,17 +33,28 @@ import {
 import { ActivityChart } from './ActivityChart';
 import { downloadCsvFile, exportCourseGroupCsv } from '../lib/exportCsv';
 import {
+  exportAchievementsExcel,
+  type AchievementExportRow,
+} from '../lib/exportExcel';
+import {
+  buildLearnerTimersMap,
+  formatHoursToHm,
+  getMonthKey,
+  MONTHLY_GOAL_HOURS,
+} from '../lib/learningTimer';
+import {
   APP_STRINGS,
   getInitials,
   parseDurationHours,
   type AppLanguage,
 } from '../lib/i18n';
 
-export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats';
+export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats' | 'extractions';
 
 interface AdminDashboardProps {
   activeTab: AdminTab;
   userName: string;
+  userRole: UserRole;
   lang: AppLanguage;
   courses: Course[];
   groups: EnrollmentGroup[];
@@ -77,6 +92,7 @@ const VISIBILITY_LABELS: Record<string, string> = {
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   activeTab,
   userName,
+  userRole,
   lang,
   courses,
   groups,
@@ -95,6 +111,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onRefreshData,
 }) => {
   const t = APP_STRINGS[lang];
+  const isTrainer = userRole === 'formateur';
 
   // Course filters
   const [filterTheme, setFilterTheme] = useState('');
@@ -109,6 +126,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [profileSearch, setProfileSearch] = useState('');
   const [profileBu, setProfileBu] = useState('');
   const [profileRole, setProfileRole] = useState('');
+  const [underGoalOnly, setUnderGoalOnly] = useState(false);
   const [importStatus, setImportStatus] = useState<{ type: 'loading' | 'success' | 'error'; text: string } | null>(null);
   const [confirmDeleteAllUsers, setConfirmDeleteAllUsers] = useState(false);
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -122,6 +140,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterResultGroupName, setFilterResultGroupName] = useState('');
   const [filterResultStatus, setFilterResultStatus] = useState('');
   const [filterResultBu, setFilterResultBu] = useState('');
+
+  // Extractions Excel filters
+  const [extractMonth, setExtractMonth] = useState(() => getMonthKey());
+  const [extractCourseId, setExtractCourseId] = useState('');
+  const [extractGroupName, setExtractGroupName] = useState('');
+  const [extractBu, setExtractBu] = useState('');
+  const [extractStatus, setExtractStatus] = useState('');
+  const [extractPreviewMode, setExtractPreviewMode] = useState<'details' | 'timers'>('details');
 
   // Derived Global KPIs
   const activeLearnersCount = useMemo(
@@ -278,6 +304,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [profiles]
   );
 
+  const learnerTimersMap = useMemo(
+    () => buildLearnerTimersMap({ profiles, courses, groups, progressList }),
+    [profiles, courses, groups, progressList]
+  );
+
+  const extractTimersMap = useMemo(
+    () =>
+      buildLearnerTimersMap({
+        profiles,
+        courses,
+        groups,
+        progressList,
+        monthKey: extractMonth,
+      }),
+    [profiles, courses, groups, progressList, extractMonth]
+  );
+
   const filteredProfiles = useMemo(() => {
     const q = profileSearch.trim().toLowerCase();
     return profiles.filter((p) => {
@@ -288,9 +331,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         (p.matricule || '').toLowerCase().includes(q);
       const matchBu = !profileBu || p.bu === profileBu;
       const matchRole = !profileRole || (p.role || '').toLowerCase() === profileRole;
-      return matchText && matchBu && matchRole;
+      if (!matchText || !matchBu || !matchRole) return false;
+      if (underGoalOnly) {
+        const timer = learnerTimersMap[p.id];
+        if (
+          !timer ||
+          (p.role || 'apprenant').toLowerCase() !== 'apprenant' ||
+          timer.status !== 'needs_assignment'
+        ) {
+          return false;
+        }
+      }
+      return true;
     });
-  }, [profiles, profileSearch, profileBu, profileRole]);
+  }, [profiles, profileSearch, profileBu, profileRole, underGoalOnly, learnerTimersMap]);
 
   // Formations assignées + obligatoires par apprenant (pour survol + fiche détaillée)
   const learnerAssignmentsMap = useMemo(() => {
@@ -506,6 +560,108 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return Math.round(sum / scored.length);
   }, [filteredResults]);
 
+  // Données consolidées pour l'extraction Excel des réalisations
+  const availableExtractGroups = useMemo(() => {
+    const relevantGroups = extractCourseId
+      ? groups.filter((g) => String(g.coursId) === String(extractCourseId))
+      : groups;
+    return Array.from(new Set(relevantGroups.map((g) => g.nom).filter(Boolean))).sort();
+  }, [groups, extractCourseId]);
+
+  const extractionAchievementRows = useMemo<AchievementExportRow[]>(() => {
+    const rows: AchievementExportRow[] = [];
+    const seenKeys = new Set<string>();
+
+    // 1. Toutes les affectations de groupes (terminées, en cours ou non commencées)
+    groups.forEach((g) => {
+      const course = courses.find((c) => c.id === g.coursId);
+      g.participants.forEach((part) => {
+        const prof = profiles.find(
+          (p) => p.id === part.user_id || p.username === part.user_id
+        );
+        const prog = progressList.find(
+          (r) =>
+            r.course_id === g.coursId &&
+            (r.user_id === part.user_id ||
+              (prof?.id && r.user_id === prof.id) ||
+              (prof?.username && r.user_id === prof.username))
+        );
+        const uid = prof?.id || part.user_id;
+        const dedupKey = `${uid}__${g.coursId}__${g.nom}`;
+        if (seenKeys.has(dedupKey)) return;
+        seenKeys.add(dedupKey);
+
+        rows.push({
+          learnerId: uid,
+          learnerName: prof?.full_name || part.nom || prof?.username || part.user_id,
+          username: prof?.username || '',
+          matricule: prof?.matricule || part.matricule || '',
+          bu: prof?.bu || part.bu || '',
+          fonction: prof?.fonction || part.fonction || '',
+          courseId: g.coursId,
+          courseTitle: course?.title || `Cours #${g.coursId}`,
+          theme: course?.theme || '',
+          niveau: course?.niveau || 1,
+          duree: course?.duree || '30 min',
+          groupName: g.nom,
+          status: prog ? (prog.completed ? 'completed' : 'inprogress') : 'not_started',
+          score: prog?.score ?? null,
+          completedAt: prog?.completed_at ?? null,
+        });
+      });
+    });
+
+    // 2. Réalisations libres ou obligatoires hors groupe
+    progressList.forEach((r) => {
+      const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
+      const uid = prof?.id || r.user_id;
+      const alreadyInGroups = rows.some(
+        (existing) => existing.learnerId === uid && existing.courseId === r.course_id
+      );
+      if (alreadyInGroups) return;
+      const course = courses.find((c) => c.id === r.course_id);
+      rows.push({
+        learnerId: uid,
+        learnerName: prof?.full_name || prof?.username || r.user_id,
+        username: prof?.username || '',
+        matricule: prof?.matricule || '',
+        bu: prof?.bu || '',
+        fonction: prof?.fonction || '',
+        courseId: r.course_id,
+        courseTitle: course?.title || `Cours #${r.course_id}`,
+        theme: course?.theme || '',
+        niveau: course?.niveau || 1,
+        duree: course?.duree || '30 min',
+        groupName: course?.visibility_mode === 'mandatory' ? 'Obligatoire' : 'Catalogue',
+        status: r.completed ? 'completed' : 'inprogress',
+        score: r.score ?? null,
+        completedAt: r.completed_at ?? null,
+      });
+    });
+
+    return rows.filter((row) => {
+      if (extractCourseId && String(row.courseId) !== String(extractCourseId)) return false;
+      if (extractGroupName && row.groupName !== extractGroupName) return false;
+      if (extractBu && row.bu !== extractBu) return false;
+      if (extractStatus && row.status !== extractStatus) return false;
+      return true;
+    });
+  }, [
+    groups,
+    courses,
+    profiles,
+    progressList,
+    extractCourseId,
+    extractGroupName,
+    extractBu,
+    extractStatus,
+  ]);
+
+  const learnerProfilesOnly = useMemo(
+    () => profiles.filter((p) => (p.role || 'apprenant').toLowerCase() === 'apprenant'),
+    [profiles]
+  );
+
   const handleDownloadUsersTemplateCsv = () => {
     const rows = [
       ['full_name', 'username', 'matricule', 'bu', 'fonction', 'role', 'password'],
@@ -538,7 +694,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         headers.forEach((h, idx) => {
           row[h] = vals[idx] || '';
         });
-        row.role = (row.role || 'apprenant').toLowerCase();
+        row.role = isTrainer ? 'apprenant' : (row.role || 'apprenant').toLowerCase();
         row.username = (row.username || '').trim();
         row.full_name = (row.full_name || '').trim();
         if (row.username) rows.push(row);
@@ -613,6 +769,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     downloadCsvFile(`rapport_formations_${now.toISOString().slice(0, 10)}.csv`, rows);
   };
 
+  const handleExportExcelAchievements = (customRows?: AchievementExportRow[], summary?: string) => {
+    exportAchievementsExcel({
+      profiles,
+      courses,
+      groups,
+      progressList,
+      achievementRows: customRows || extractionAchievementRows,
+      monthKey: extractMonth,
+      filterSummary: summary,
+    });
+  };
+
+  const handleExportResultsExcel = () => {
+    const mapped: AchievementExportRow[] = filteredResults.map((r) => {
+      const course = courses.find((c) => c.id === r.courseId);
+      const prof = profiles.find((p) => p.id === r.userId || p.username === r.userId);
+      return {
+        learnerId: prof?.id || r.userId,
+        learnerName: r.learnerName,
+        username: prof?.username || '',
+        matricule: r.matricule,
+        bu: r.bu,
+        fonction: r.fonction,
+        courseId: r.courseId,
+        courseTitle: r.courseTitle,
+        theme: r.theme,
+        niveau: course?.niveau || 1,
+        duree: course?.duree || '30 min',
+        groupName: r.groupName || '—',
+        status: r.status,
+        score: r.score,
+        completedAt: r.completedAt,
+      };
+    });
+    handleExportExcelAchievements(
+      mapped,
+      filterResultGroupName ? `Groupe ${filterResultGroupName}` : 'Résultats filtrés'
+    );
+  };
+
   return (
     <div className="space-y-5">
       {/* VUE GLOBALE */}
@@ -622,7 +818,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1.5">
-                {t.overview}
+                {isTrainer ? t.trainerSpace : t.overview}
               </p>
               <h1 className="font-display text-[26px] font-extrabold tracking-tight text-[#172b36] leading-tight">
                 {t.greetingPrefix} {userName}{' '}
@@ -636,10 +832,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
-                onClick={handleExportResultsCsv}
+                onClick={() => handleExportExcelAchievements()}
                 className="h-9 px-3.5 rounded-lg border border-[#dce6e8] bg-white hover:bg-[#f6f9fa] text-[#53666f] text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap"
               >
-                <Download className="w-3.5 h-3.5" />
+                <FileSpreadsheet className="w-3.5 h-3.5 text-[#087c78]" />
                 <span>{t.exportData}</span>
               </button>
               <button
@@ -1373,13 +1569,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
-                {t.workspace}
+                {isTrainer ? t.trainerSpace : t.workspace}
               </p>
               <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
-                Gestion des utilisateurs
+                {isTrainer ? 'Gestion des collaborateurs' : 'Gestion des utilisateurs'}
               </h1>
               <p className="text-xs text-[#71818a] mt-0.5">
-                Créez vos collaborateurs individuellement, importez un CSV ou survolez/cliquez pour consulter leurs formations assignées.
+                {isTrainer
+                  ? 'Ajoutez des collaborateurs (apprenants) et suivez le reste sur leur timer mensuel de 3h/mois.'
+                  : 'Créez vos collaborateurs individuellement, importez un CSV ou consultez leur timer 3h/mois et formations assignées.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1399,7 +1597,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
               >
                 <UserPlus className="w-4 h-4" />
-                <span>Ajouter un utilisateur</span>
+                <span>
+                  {isTrainer ? 'Ajouter un collaborateur' : 'Ajouter un utilisateur'}
+                </span>
               </button>
               <button
                 type="button"
@@ -1417,25 +1617,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <Upload className="w-4 h-4" />
                 <span>Importer CSV</span>
               </button>
-              {confirmDeleteAllUsers ? (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await onDeleteAllProfiles();
-                    setConfirmDeleteAllUsers(false);
-                  }}
-                  className="h-9 px-3.5 rounded-lg bg-[#c0392b] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
-                >
-                  Confirmer la suppression totale
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteAllUsers(true)}
-                  className="h-9 px-3.5 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
-                >
-                  Tout supprimer
-                </button>
+              {!isTrainer && (
+                confirmDeleteAllUsers ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onDeleteAllProfiles();
+                      setConfirmDeleteAllUsers(false);
+                    }}
+                    className="h-9 px-3.5 rounded-lg bg-[#c0392b] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                  >
+                    Confirmer la suppression totale
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteAllUsers(true)}
+                    className="h-9 px-3.5 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    Tout supprimer
+                  </button>
+                )
               )}
             </div>
           </div>
@@ -1492,10 +1694,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <button
               type="button"
+              onClick={() => setUnderGoalOnly((v) => !v)}
+              className={`h-9 px-3 rounded-lg border text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+                underGoalOnly
+                  ? 'bg-[#fff2e4] border-[#f2d0a7] text-[#a9631d]'
+                  : 'bg-white border-[#e5ecee] text-[#53666f] hover:bg-[#f6f9fa]'
+              }`}
+            >
+              <Timer className="w-3.5 h-3.5" />
+              <span>Sous 3h/mois uniquement</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 setProfileSearch('');
                 setProfileBu('');
                 setProfileRole('');
+                setUnderGoalOnly(false);
               }}
               className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] text-xs font-bold text-[#087c78] cursor-pointer whitespace-nowrap"
             >
@@ -1514,9 +1730,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
                     <th className="py-3 px-4 font-bold">Nom complet</th>
                     <th className="py-3 px-4 font-bold">Identifiant</th>
-                    <th className="py-3 px-4 font-bold">Matricule</th>
                     <th className="py-3 px-4 font-bold">BU / Fonction</th>
                     <th className="py-3 px-4 font-bold">Rôle</th>
+                    <th className="py-3 px-4 font-bold">Timer 3h / mois</th>
                     <th className="py-3 px-4 font-bold">Formations assignées</th>
                     <th className="py-3 px-4 font-bold text-right">Actions</th>
                   </tr>
@@ -1533,6 +1749,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       const assignedItems = learnerAssignmentsMap[p.id] || [];
                       const doneItemsCount = assignedItems.filter((it) => it.completed).length;
                       const isHovered = hoveredProfileId === p.id;
+                      const timer = learnerTimersMap[p.id];
+                      const roleLower = (p.role || 'apprenant').toLowerCase();
+                      const canEditTarget = !isTrainer || roleLower === 'apprenant';
 
                       return (
                         <tr
@@ -1544,22 +1763,71 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <span className="w-7 h-7 rounded-full bg-[#e9f2f3] text-[#536d77] text-[10px] font-bold flex items-center justify-center shrink-0">
                                 {getInitials(p.full_name || p.username)}
                               </span>
-                              <span className="font-bold text-[#172b36]">
-                                {p.full_name || p.username || '—'}
-                              </span>
+                              <div>
+                                <div className="font-bold text-[#172b36]">
+                                  {p.full_name || p.username || '—'}
+                                </div>
+                                {p.matricule && (
+                                  <div className="text-[10px] font-mono-tabular text-[#71818a]">
+                                    {p.matricule}
+                                  </div>
+                                )}
+                              </div>
                             </div>
                           </td>
                           <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
                             {p.username || '—'}
-                          </td>
-                          <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
-                            {p.matricule || '—'}
                           </td>
                           <td className="py-3 px-4 text-[#5d6c71]">
                             {[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}
                           </td>
                           <td className="py-3 px-4 capitalize text-[#5d6c71]">
                             {p.role || 'apprenant'}
+                          </td>
+                          <td className="py-3 px-4 min-w-[180px]">
+                            {roleLower === 'admin' ? (
+                              <span className="text-[11px] text-[#879296]">—</span>
+                            ) : timer ? (
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between text-[11px] tabular-nums">
+                                  <span className="font-bold text-[#172b36]">
+                                    {formatHoursToHm(timer.completedThisMonthHours)} / 3h 00
+                                  </span>
+                                  <span
+                                    className={`font-bold ${
+                                      timer.status === 'goal_reached'
+                                        ? 'text-[#26845c]'
+                                        : timer.status === 'aligned'
+                                        ? 'text-[#087c78]'
+                                        : 'text-[#bc7545]'
+                                    }`}
+                                  >
+                                    {timer.remainingTimerHours > 0
+                                      ? `Reste ${formatHoursToHm(timer.remainingTimerHours)}`
+                                      : 'Atteint'}
+                                  </span>
+                                </div>
+                                <div className="h-1.5 rounded-full bg-[#edf2f3] overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      timer.status === 'goal_reached'
+                                        ? 'bg-[#26845c]'
+                                        : 'bg-[#00afa9]'
+                                    }`}
+                                    style={{ width: `${timer.progressPct}%` }}
+                                  />
+                                </div>
+                                <div className="text-[10px] text-[#71818a] tabular-nums">
+                                  {timer.status === 'needs_assignment'
+                                    ? `À affecter : +${formatHoursToHm(timer.missingAssignmentHours)}`
+                                    : timer.assignedPendingHours > 0
+                                    ? `${formatHoursToHm(timer.assignedPendingHours)} planifiée(s)`
+                                    : 'Objectif mensuel validé'}
+                                </div>
+                              </div>
+                            ) : (
+                              '—'
+                            )}
                           </td>
                           <td className="py-3 px-4 relative">
                             <div
@@ -1622,35 +1890,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     </ul>
                                   )}
                                   <p className="text-[10px] text-[#71818a] mt-2 pt-1.5 border-t border-[#eef3f4]">
-                                    Cliquez pour ouvrir la fiche détaillée
+                                    Cliquez pour ouvrir la fiche détaillée et le timer 3h
                                   </p>
                                 </div>
                               )}
                             </div>
                           </td>
                           <td className="py-3 px-4 text-right">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingUser(p);
-                                  setUserModalOpen(true);
-                                }}
-                                title="Modifier"
-                                className="h-8 px-2.5 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#172b36] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            {canEditTarget ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingUser(p);
+                                    setUserModalOpen(true);
+                                  }}
+                                  title="Modifier"
+                                  className="h-8 px-2.5 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#172b36] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                  <span>Modifier</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteProfile(p.id)}
+                                  title="Supprimer"
+                                  className="h-8 w-8 rounded-md border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] inline-flex items-center justify-center cursor-pointer transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <span
+                                title="Seul un administrateur peut modifier ce rôle"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#f4f7f8] text-[#71818a] text-[11px] font-semibold"
                               >
-                                <Pencil className="w-3.5 h-3.5" />
-                                <span>Modifier</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onDeleteProfile(p.id)}
-                                title="Supprimer"
-                                className="h-8 w-8 rounded-md border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] inline-flex items-center justify-center cursor-pointer transition-colors"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
+                                <Lock className="w-3 h-3" />
+                                <span>Protégé</span>
+                              </span>
+                            )}
                           </td>
                         </tr>
                       );
@@ -1678,18 +1956,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 Suivez les complétions par cours ou par groupe assigné et exportez vos rapports CSV.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleExportResultsCsv}
-              className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
-            >
-              <Download className="w-4 h-4" />
-              <span>
-                {matchedCourseGroupForExport
-                  ? `Exporter le groupe (${matchedCourseGroupForExport.group.nom})`
-                  : 'Exporter en CSV'}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleExportResultsExcel}
+                className="h-9 px-3.5 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>Exporter en Excel (.xlsx)</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportResultsCsv}
+                className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-4 h-4" />
+                <span>
+                  {matchedCourseGroupForExport
+                    ? `Exporter le groupe (${matchedCourseGroupForExport.group.nom})`
+                    : 'Exporter en CSV'}
+                </span>
+              </button>
+            </div>
           </div>
 
           <div className="connecteo-panel p-4 flex flex-wrap items-center gap-3">
@@ -1876,9 +2164,364 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
+      {/* EXTRACTIONS EXCEL DES RÉALISATIONS */}
+      {activeTab === 'extractions' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
+                {isTrainer ? t.trainerSpace : t.workspace}
+              </p>
+              <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
+                Extractions Excel des réalisations
+              </h1>
+              <p className="text-xs text-[#71818a] mt-0.5">
+                Générez un classeur Excel multi-feuilles (Synthèse Apprenants + Timer {MONTHLY_GOAL_HOURS}h/mois, Détail des réalisations et Cohortes).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                handleExportExcelAchievements(
+                  extractionAchievementRows,
+                  [
+                    `Mois ${extractMonth}`,
+                    extractBu ? `BU ${extractBu}` : '',
+                    extractGroupName ? `Groupe ${extractGroupName}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                )
+              }
+              className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Télécharger l&apos;extraction Excel (.xlsx)</span>
+            </button>
+          </div>
+
+          {/* Filtres de l'extraction */}
+          <div className="connecteo-panel p-4 flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <label className="text-[11px] font-bold text-[#64777f]">
+                Mois du timer 3h :
+              </label>
+              <input
+                type="month"
+                value={extractMonth}
+                onChange={(e) => setExtractMonth(e.target.value || getMonthKey())}
+                className="h-9 px-2.5 rounded-lg border border-[#e5ecee] text-xs bg-white font-mono-tabular"
+              />
+            </div>
+
+            <select
+              value={extractCourseId}
+              onChange={(e) => {
+                setExtractCourseId(e.target.value);
+                setExtractGroupName('');
+              }}
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white min-w-[200px]"
+            >
+              <option value="">Toutes les formations</option>
+              {courses.map((c) => (
+                <option key={c.id} value={String(c.id)}>
+                  {c.title}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={extractGroupName}
+              onChange={(e) => setExtractGroupName(e.target.value)}
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
+            >
+              <option value="">Tous les groupes</option>
+              {availableExtractGroups.map((gn) => (
+                <option key={gn} value={gn}>
+                  {gn}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={extractBu}
+              onChange={(e) => setExtractBu(e.target.value)}
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
+            >
+              <option value="">Toutes les BU</option>
+              {uniqueBus.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={extractStatus}
+              onChange={(e) => setExtractStatus(e.target.value)}
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
+            >
+              <option value="">Tous les statuts</option>
+              <option value="completed">Terminé</option>
+              <option value="inprogress">En cours</option>
+              <option value="not_started">Non commencé</option>
+            </select>
+
+            {(extractCourseId || extractGroupName || extractBu || extractStatus) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setExtractCourseId('');
+                  setExtractGroupName('');
+                  setExtractBu('');
+                  setExtractStatus('');
+                }}
+                className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] text-xs font-bold text-[#087c78] cursor-pointer whitespace-nowrap"
+              >
+                Réinitialiser
+              </button>
+            )}
+          </div>
+
+          {/* 4 KPI de l'extraction */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="connecteo-panel p-4">
+              <p className="text-xs font-semibold text-[#71818a]">Apprenants suivis</p>
+              <p className="font-display text-2xl font-extrabold text-[#172b36] mt-1 tabular-nums">
+                {learnerProfilesOnly.length}
+              </p>
+            </div>
+            <div className="connecteo-panel p-4">
+              <p className="text-xs font-semibold text-[#71818a]">Réalisations validées</p>
+              <p className="font-display text-2xl font-extrabold text-[#087c78] mt-1 tabular-nums">
+                {extractionAchievementRows.filter((r) => r.status === 'completed').length}
+                <span className="text-sm font-semibold text-[#71818a] ml-1">
+                  / {extractionAchievementRows.length}
+                </span>
+              </p>
+            </div>
+            <div className="connecteo-panel p-4">
+              <p className="text-xs font-semibold text-[#71818a]">Score moyen quiz</p>
+              <p className="font-display text-2xl font-extrabold text-[#172b36] mt-1 tabular-nums">
+                {(() => {
+                  const scored = extractionAchievementRows.filter(
+                    (r) => typeof r.score === 'number'
+                  );
+                  if (scored.length === 0) return '—';
+                  const avg = Math.round(
+                    scored.reduce((acc, r) => acc + Number(r.score || 0), 0) / scored.length
+                  );
+                  return `${avg}%`;
+                })()}
+              </p>
+            </div>
+            <div className="connecteo-panel p-4">
+              <p className="text-xs font-semibold text-[#71818a]">
+                Objectif 3h/mois atteint ({extractMonth})
+              </p>
+              <p className="font-display text-2xl font-extrabold text-[#26845c] mt-1 tabular-nums">
+                {
+                  learnerProfilesOnly.filter(
+                    (p) => extractTimersMap[p.id]?.status === 'goal_reached'
+                  ).length
+                }
+                <span className="text-sm font-semibold text-[#71818a] ml-1">
+                  / {learnerProfilesOnly.length}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          {/* Sélecteur d'aperçu */}
+          <div className="connecteo-panel overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#e5ecee] flex flex-wrap items-center justify-between gap-3 bg-[#fbfdfd]">
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-[#eef3f4]">
+                <button
+                  type="button"
+                  onClick={() => setExtractPreviewMode('details')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-bold cursor-pointer transition-colors ${
+                    extractPreviewMode === 'details'
+                      ? 'bg-white text-[#087c78] shadow-xs'
+                      : 'text-[#64767e] hover:text-[#172b36]'
+                  }`}
+                >
+                  Aperçu Réalisations ({extractionAchievementRows.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExtractPreviewMode('timers')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-bold cursor-pointer transition-colors ${
+                    extractPreviewMode === 'timers'
+                      ? 'bg-white text-[#087c78] shadow-xs'
+                      : 'text-[#64767e] hover:text-[#172b36]'
+                  }`}
+                >
+                  Synthèse Timer 3h / mois ({learnerProfilesOnly.length})
+                </button>
+              </div>
+              <span className="text-[11px] text-[#71818a]">
+                Le fichier .xlsx exporte les 3 onglets complets (Synthèse, Détail, Cohortes)
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              {extractPreviewMode === 'details' ? (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
+                      <th className="py-3 px-4 font-bold">Apprenant</th>
+                      <th className="py-3 px-4 font-bold">BU / Fonction</th>
+                      <th className="py-3 px-4 font-bold">Formation</th>
+                      <th className="py-3 px-4 font-bold">Durée</th>
+                      <th className="py-3 px-4 font-bold">Groupe</th>
+                      <th className="py-3 px-4 font-bold">Statut</th>
+                      <th className="py-3 px-4 font-bold text-right">Score quiz</th>
+                      <th className="py-3 px-4 font-bold">Date validation</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {extractionAchievementRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-10 text-center text-[#71818a]">
+                          Aucune réalisation correspondante pour ces filtres.
+                        </td>
+                      </tr>
+                    ) : (
+                      extractionAchievementRows.map((row, idx) => (
+                        <tr
+                          key={`${row.learnerId}-${row.courseId}-${idx}`}
+                          className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
+                        >
+                          <td className="py-3 px-4 font-bold text-[#172b36]">
+                            {row.learnerName}
+                          </td>
+                          <td className="py-3 px-4 text-[#5d6c71]">
+                            {[row.bu, row.fonction].filter(Boolean).join(' · ') || '—'}
+                          </td>
+                          <td className="py-3 px-4 text-[#172b36] font-medium">
+                            {row.courseTitle}
+                          </td>
+                          <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
+                            {row.duree}
+                          </td>
+                          <td className="py-3 px-4 text-[#5d6c71]">
+                            {row.groupName || '—'}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded-[5px] text-[10px] font-bold ${
+                                row.status === 'completed'
+                                  ? 'bg-[#e7f7ef] text-[#26845c]'
+                                  : row.status === 'inprogress'
+                                  ? 'bg-[#eaf1ff] text-[#5576bd]'
+                                  : 'bg-[#fff0e8] text-[#bc7545]'
+                              }`}
+                            >
+                              {row.status === 'completed'
+                                ? 'Terminé'
+                                : row.status === 'inprogress'
+                                ? 'En cours'
+                                : 'Non commencé'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#172b36]">
+                            {row.score !== null ? `${row.score}%` : '—'}
+                          </td>
+                          <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
+                            {row.completedAt
+                              ? new Date(row.completedAt).toLocaleDateString('fr-FR')
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
+                      <th className="py-3 px-4 font-bold">Collaborateur</th>
+                      <th className="py-3 px-4 font-bold">BU / Fonction</th>
+                      <th className="py-3 px-4 font-bold text-right">
+                        Validées ({extractMonth})
+                      </th>
+                      <th className="py-3 px-4 font-bold text-right">Reste timer 3h</th>
+                      <th className="py-3 px-4 font-bold text-right">
+                        Heures assignées en attente
+                      </th>
+                      <th className="py-3 px-4 font-bold">Alignement objectif</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {learnerProfilesOnly.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-10 text-center text-[#71818a]">
+                          Aucun apprenant enregistré.
+                        </td>
+                      </tr>
+                    ) : (
+                      learnerProfilesOnly
+                        .filter((p) => !extractBu || p.bu === extractBu)
+                        .map((p) => {
+                          const timer = extractTimersMap[p.id];
+                          return (
+                            <tr
+                              key={p.id}
+                              className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
+                            >
+                              <td className="py-3 px-4 font-bold text-[#172b36]">
+                                {p.full_name || p.username}
+                              </td>
+                              <td className="py-3 px-4 text-[#5d6c71]">
+                                {[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#172b36]">
+                                {formatHoursToHm(timer.completedThisMonthHours)} / 3h 00
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono-tabular font-bold text-[#087c78]">
+                                {timer.remainingTimerHours > 0
+                                  ? formatHoursToHm(timer.remainingTimerHours)
+                                  : '0h 00'}
+                              </td>
+                              <td className="py-3 px-4 text-right font-mono-tabular text-[#5d6c71]">
+                                {formatHoursToHm(timer.assignedPendingHours)}
+                              </td>
+                              <td className="py-3 px-4">
+                                <span
+                                  className={`inline-block px-2 py-0.5 rounded-[5px] text-[10px] font-bold ${
+                                    timer.status === 'goal_reached'
+                                      ? 'bg-[#e7f7ef] text-[#26845c]'
+                                      : timer.status === 'aligned'
+                                      ? 'bg-[#e8f8f6] text-[#087c78]'
+                                      : 'bg-[#fff2e4] text-[#bc7545]'
+                                  }`}
+                                >
+                                  {timer.status === 'goal_reached'
+                                    ? 'Objectif 3h atteint'
+                                    : timer.status === 'aligned'
+                                    ? 'Aligné sur 3h/mois'
+                                    : `À affecter (+${formatHoursToHm(
+                                        timer.missingAssignmentHours
+                                      )})`}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })
+                    )}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       <UserModal
         open={userModalOpen}
         editingUser={editingUser}
+        currentUserRole={userRole}
         onClose={() => {
           setUserModalOpen(false);
           setEditingUser(null);
@@ -1889,6 +2532,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <LearnerProfileDrawer
         profile={inspectedProfile}
         items={inspectedProfile ? learnerAssignmentsMap[inspectedProfile.id] || [] : []}
+        monthlyTimer={inspectedProfile ? learnerTimersMap[inspectedProfile.id] : undefined}
         onClose={() => setInspectedProfileId(null)}
       />
     </div>

@@ -48,7 +48,9 @@ export default function App() {
     try {
       const raw = sessionStorage.getItem('sessionUser');
       const parsed = raw ? (JSON.parse(raw) as UserSession) : null;
-      return parsed?.role === 'admin' ? 'admin' : 'learner';
+      return parsed?.role === 'admin' || parsed?.role === 'formateur'
+        ? 'admin'
+        : 'learner';
     } catch {
       return 'learner';
     }
@@ -211,8 +213,8 @@ export default function App() {
 
       setCourses(loadedCourses);
 
-      // Pending notifications for admin
-      if (activeUser.role === 'admin') {
+      // Pending notifications for admin & formateur
+      if (activeUser.role === 'admin' || activeUser.role === 'formateur') {
         const { data: reqData } = await supabaseClient
           .from('enrollment_requests')
           .select(
@@ -236,7 +238,11 @@ export default function App() {
   const handleLogin = (loggedUser: UserSession) => {
     sessionStorage.setItem('sessionUser', JSON.stringify(loggedUser));
     setUser(loggedUser);
-    setWorkspaceMode(loggedUser.role === 'admin' ? 'admin' : 'learner');
+    setWorkspaceMode(
+      loggedUser.role === 'admin' || loggedUser.role === 'formateur'
+        ? 'admin'
+        : 'learner'
+    );
     setAdminTab('global');
     setLearnerTab('dashboard');
   };
@@ -369,11 +375,13 @@ export default function App() {
   }
 
   const str = APP_STRINGS[lang];
+  const canManage = user.role === 'admin' || user.role === 'formateur';
   const adminNav: NavItem[] = [
     { id: 'global', label: str.overview },
     { id: 'cours', label: str.courses },
     { id: 'utilisateurs', label: str.users },
     { id: 'resultats', label: str.results },
+    { id: 'extractions', label: str.extractions },
   ];
   const learnerNav: NavItem[] = [
     { id: 'dashboard', label: str.dashboard },
@@ -397,7 +405,7 @@ export default function App() {
         }}
         workspaceMode={workspaceMode}
         onSwitchWorkspace={
-          user.role === 'admin' ? () => handleSwitchWorkspace() : undefined
+          canManage ? () => handleSwitchWorkspace() : undefined
         }
         pendingNotifCount={pendingRequests.length}
         onOpenNotifications={() => {
@@ -417,7 +425,7 @@ export default function App() {
           navItems={workspaceMode === 'admin' ? adminNav : learnerNav}
           activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
           workspaceMode={workspaceMode}
-          onSwitchWorkspace={user.role === 'admin' ? handleSwitchWorkspace : undefined}
+          onSwitchWorkspace={canManage ? handleSwitchWorkspace : undefined}
           pendingNotifCount={pendingRequests.length}
           onOpenNotifications={() => {
             setNotifOpen(true);
@@ -483,6 +491,7 @@ export default function App() {
           <AdminDashboard
             activeTab={adminTab}
             userName={user.name}
+            userRole={user.role}
             lang={lang}
             courses={courses}
             groups={groups}
@@ -556,6 +565,9 @@ export default function App() {
 
       <AffectationModal
         course={assignCourse}
+        courses={courses}
+        groups={groups}
+        progressList={progressList}
         onClose={() => setAssignCourse(null)}
         onAssigned={async () => {
           await loadAllData(user);

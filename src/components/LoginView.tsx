@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { UserSession } from '../types';
+import type { UserRole, UserSession } from '../types';
 import { supabaseClient } from '../lib/supabase';
 
 interface LoginViewProps {
@@ -14,9 +14,17 @@ interface ProfileAuthRecord {
   password?: string | null;
 }
 
+function normalizeUserRole(raw?: string | null): UserRole {
+  const r = (raw || '').toLowerCase().trim();
+  if (r === 'admin') return 'admin';
+  if (r === 'formateur') return 'formateur';
+  return 'apprenant';
+}
+
 const FALLBACK_ACCOUNTS: Array<UserSession & { password: string }> = [
   { username: 'admin', password: 'admin', name: 'Dylan', role: 'admin' },
   { username: 'admin.test', password: 'admin', name: 'Admin Connecteo', role: 'admin' },
+  { username: 'formateur', password: 'formateur', name: 'Formateur Connecteo', role: 'formateur' },
   { username: 'test1', password: 'pass1', name: 'Test 1', role: 'apprenant' },
   { username: 'test', password: 'pass1', name: 'Test 1', role: 'apprenant' },
   { username: 'test2', password: 'pass2', name: 'Test 2', role: 'apprenant' },
@@ -50,8 +58,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
             password: p,
           });
         if (!authError && authData.user) {
-          const metaRole =
-            authData.user.user_metadata?.role === 'admin' ? 'admin' : 'apprenant';
+          const metaRole = normalizeUserRole(
+            String(authData.user.user_metadata?.role || '')
+          );
           const metaName = String(
             authData.user.user_metadata?.full_name ||
               authData.user.email?.split('@')[0] ||
@@ -88,12 +97,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
       }
 
       if (profileRecord) {
+        const resolvedRole = normalizeUserRole(profileRecord.role);
+
         if (typeof profileRecord.password === 'string' && profileRecord.password.length > 0) {
           if (profileRecord.password === p) {
             onLogin({
               username: profileRecord.username,
               name: profileRecord.full_name || profileRecord.username,
-              role: profileRecord.role?.toLowerCase() === 'admin' ? 'admin' : 'apprenant',
+              role: resolvedRole,
             });
             return;
           }
@@ -109,7 +120,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
             onLogin({
               username: profileRecord.username,
               name: profileRecord.full_name || profileRecord.username,
-              role: profileRecord.role?.toLowerCase() === 'admin' ? 'admin' : 'apprenant',
+              role: resolvedRole,
             });
             return;
           }
@@ -119,14 +130,14 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
 
         // Pour les apprenants créés sans colonne `password`, le matricule fait office de mot de passe initial
         if (
-          profileRecord.role?.toLowerCase() !== 'admin' &&
+          resolvedRole !== 'admin' &&
           profileRecord.matricule &&
           profileRecord.matricule === p
         ) {
           onLogin({
             username: profileRecord.username,
             name: profileRecord.full_name || profileRecord.username,
-            role: profileRecord.role?.toLowerCase() === 'formateur' ? 'formateur' : 'apprenant',
+            role: resolvedRole,
           });
           return;
         }

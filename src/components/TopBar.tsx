@@ -82,7 +82,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       {/* Right: Role preview selector + Lang switch + Notifications + Profile Dropdown */}
       <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
-        {user.role === 'admin' && onSwitchWorkspace && (
+        {(user.role === 'admin' || user.role === 'formateur') && onSwitchWorkspace && (
           <label className="hidden md:flex items-center gap-2 text-[11px] text-[#71818a]">
             <span>{t.previewRole}</span>
             <select
@@ -93,7 +93,9 @@ export const TopBar: React.FC<TopBarProps> = ({
               aria-label={t.previewRole}
               className="h-[34px] px-2.5 rounded-[7px] border border-[#e5ecee] bg-white text-[11px] font-semibold text-[#172b36] focus:outline-none focus:border-[#00afa9] cursor-pointer"
             >
-              <option value="admin">{t.adminView}</option>
+              <option value="admin">
+                {user.role === 'formateur' ? t.trainerView : t.adminView}
+              </option>
               <option value="learner">{t.learnerView}</option>
             </select>
           </label>
@@ -145,11 +147,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                   {user.name}
                 </strong>
                 <small className="block text-[11px] text-[#71818a] mt-0.5 truncate">
-                  {workspaceMode === 'admin' ? t.adminSpace : t.learnerSpace} · @{user.username}
+                  {workspaceMode === 'admin'
+                    ? user.role === 'formateur'
+                      ? t.trainerSpace
+                      : t.adminSpace
+                    : t.learnerSpace}{' '}
+                  · @{user.username}
                 </small>
               </div>
 
-              {user.role === 'admin' && onSwitchWorkspace && (
+              {(user.role === 'admin' || user.role === 'formateur') && onSwitchWorkspace && (
                 <button
                   type="button"
                   onClick={() => {
@@ -160,7 +167,11 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />
                   <span>
-                    {workspaceMode === 'admin' ? t.switchToLearner : t.switchToAdmin}
+                    {workspaceMode === 'admin'
+                      ? t.switchToLearner
+                      : user.role === 'formateur'
+                      ? t.switchToTrainer
+                      : t.switchToAdmin}
                   </span>
                 </button>
               )}

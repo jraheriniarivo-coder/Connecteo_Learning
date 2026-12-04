@@ -1,16 +1,27 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { X } from 'lucide-react';
-import type { Course, Profile } from '../types';
+import { X, Clock } from 'lucide-react';
+import type { Course, EnrollmentGroup, Profile, ProgressRecord } from '../types';
 import { supabaseClient } from '../lib/supabase';
+import { parseDurationHours } from '../lib/i18n';
+import {
+  buildLearnerTimersMap,
+  formatHoursToHm,
+} from '../lib/learningTimer';
 
 interface AffectationModalProps {
   course: Course | null;
+  courses?: Course[];
+  groups?: EnrollmentGroup[];
+  progressList?: ProgressRecord[];
   onClose: () => void;
   onAssigned: () => Promise<void>;
 }
 
 export const AffectationModal: React.FC<AffectationModalProps> = ({
   course,
+  courses = [],
+  groups = [],
+  progressList = [],
   onClose,
   onAssigned,
 }) => {
@@ -39,9 +50,24 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
           setError('Impossible de charger la liste des collaborateurs.');
           return;
         }
-        setProfiles((data || []).filter((p) => p.role !== 'admin'));
+        setProfiles(
+          ((data as Profile[] | null) || []).filter(
+            (p) => (p.role || 'apprenant').toLowerCase() !== 'admin'
+          )
+        );
       });
   }, [course]);
+
+  const timersMap = useMemo(
+    () =>
+      buildLearnerTimersMap({
+        profiles,
+        courses,
+        groups,
+        progressList,
+      }),
+    [profiles, courses, groups, progressList]
+  );
 
   const bus = useMemo(
     () => Array.from(new Set(profiles.map((p) => p.bu).filter(Boolean) as string[])).sort(),
@@ -55,10 +81,22 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
 
   if (!course) return null;
 
+  const courseDurationHours = parseDurationHours(course.duree);
+
   const toggleUser = (id: string) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
+  };
+
+  const selectUnderTarget = () => {
+    const ids = visibleProfiles
+      .filter((p) => {
+        const tm = timersMap[p.id];
+        return tm && tm.missingAssignmentHours > 0;
+      })
+      .map((p) => p.id);
+    setSelectedIds(ids);
   };
 
   const handleAssign = async () => {
@@ -98,13 +136,16 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0d272c]/50 backdrop-blur-[3px] p-4">
-      <div className="w-full max-w-3xl max-h-[90vh] bg-white rounded-2xl border border-[#dce7e9] shadow-2xl flex flex-col overflow-hidden">
+      <div className="w-full max-w-4xl max-h-[90vh] bg-white rounded-2xl border border-[#dce7e9] shadow-2xl flex flex-col overflow-hidden">
         <div className="px-6 py-4 border-b border-[#e5eeee] flex items-center justify-between bg-[#f8fbfb]">
           <div>
             <h3 className="text-base font-bold text-[#096475]">
               Affecter des participants
             </h3>
-            <p className="text-xs text-[#6f7d81]">{course.title}</p>
+            <p className="text-xs text-[#6f7d81]">
+              {course.title} · Durée comptabilisée : {course.duree} (+
+              {formatHoursToHm(courseDurationHours)})
+            </p>
           </div>
           <button
             type="button"
@@ -124,7 +165,7 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2.5">
               <label className="text-xs font-bold text-[#243238]">Filtrer par BU :</label>
               <select
                 value={buFilter}
@@ -138,6 +179,15 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
                   </option>
                 ))}
               </select>
+
+              <button
+                type="button"
+                onClick={selectUnderTarget}
+                className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d6f2ee] text-[#087c78] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Cibler les apprenants &lt; 3h/mois</span>
+              </button>
             </div>
             <span className="text-xs font-semibold text-[#096475] tabular-nums">
               {selectedIds.length} sélectionné(s)
@@ -155,9 +205,9 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
                   <tr className="bg-[#edf7f6] text-[#096475] border-b border-[#dce8e9]">
                     <th className="py-2.5 px-3 w-10">Choix</th>
                     <th className="py-2.5 px-3">Nom complet</th>
-                    <th className="py-2.5 px-3">Matricule</th>
-                    <th className="py-2.5 px-3">BU</th>
-                    <th className="py-2.5 px-3">Fonction</th>
+                    <th className="py-2.5 px-3">BU / Fonction</th>
+                    <th className="py-2.5 px-3">Timer 3h / mois</th>
+                    <th className="py-2.5 px-3">Alignement cours</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -168,29 +218,77 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    visibleProfiles.map((p) => (
-                      <tr
-                        key={p.id}
-                        className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
-                      >
-                        <td className="py-2.5 px-3">
-                          <input
-                            type="checkbox"
-                            checked={selectedIds.includes(p.id)}
-                            onChange={() => toggleUser(p.id)}
-                            className="accent-[#00afa9] cursor-pointer"
-                          />
-                        </td>
-                        <td className="py-2.5 px-3 font-semibold text-[#243238]">
-                          {p.full_name || p.username}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono-tabular text-[#5d6c71]">
-                          {p.matricule || '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-[#5d6c71]">{p.bu || '—'}</td>
-                        <td className="py-2.5 px-3 text-[#5d6c71]">{p.fonction || '—'}</td>
-                      </tr>
-                    ))
+                    visibleProfiles.map((p) => {
+                      const timer = timersMap[p.id];
+                      const isSelected = selectedIds.includes(p.id);
+                      const projected = timer
+                        ? timer.totalCoveredHours + (isSelected ? courseDurationHours : 0)
+                        : courseDurationHours;
+
+                      return (
+                        <tr
+                          key={p.id}
+                          className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                        >
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleUser(p.id)}
+                              className="accent-[#00afa9] cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="font-semibold text-[#243238]">
+                              {p.full_name || p.username}
+                            </div>
+                            {p.matricule && (
+                              <div className="text-[11px] font-mono-tabular text-[#71818a]">
+                                {p.matricule}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-[#5d6c71]">
+                            {[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}
+                          </td>
+                          <td className="py-2.5 px-3 tabular-nums">
+                            {timer ? (
+                              <div>
+                                <div className="font-bold text-[#172b36]">
+                                  {formatHoursToHm(timer.completedThisMonthHours)} / 3h 00
+                                </div>
+                                <div className="text-[11px] text-[#71818a]">
+                                  {timer.remainingTimerHours === 0
+                                    ? 'Objectif mensuel atteint'
+                                    : `Reste ${formatHoursToHm(timer.remainingTimerHours)} dans le timer`}
+                                </div>
+                              </div>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 tabular-nums">
+                            {timer ? (
+                              <div className="space-y-0.5">
+                                <span
+                                  className={`text-[11px] font-bold ${
+                                    projected >= 3 ? 'text-[#16a34a]' : 'text-[#d97706]'
+                                  }`}
+                                >
+                                  {isSelected
+                                    ? `Planifié après ajout : ${formatHoursToHm(projected)}`
+                                    : timer.missingAssignmentHours > 0
+                                    ? `Manque ${formatHoursToHm(timer.missingAssignmentHours)}`
+                                    : `Couvert (${formatHoursToHm(timer.totalCoveredHours)})`}
+                                </span>
+                              </div>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>

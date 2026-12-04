@@ -1,0 +1,309 @@
+import * as XLSX from 'xlsx';
+import type { Course, EnrollmentGroup, Profile, ProgressRecord } from '../types';
+import { parseDurationHours } from './i18n';
+import {
+  buildLearnerTimersMap,
+  formatHoursToHm,
+  getMonthKey,
+  MONTHLY_GOAL_HOURS,
+} from './learningTimer';
+
+export interface AchievementExportRow {
+  learnerId: string;
+  learnerName: string;
+  username: string;
+  matricule: string;
+  bu: string;
+  fonction: string;
+  courseId: number;
+  courseTitle: string;
+  theme: string;
+  niveau: number;
+  duree: string;
+  groupName: string;
+  status: 'completed' | 'inprogress' | 'not_started';
+  score: number | null;
+  completedAt: string | null;
+}
+
+export function exportAchievementsExcel(params: {
+  profiles: Profile[];
+  courses: Course[];
+  groups: EnrollmentGroup[];
+  progressList: ProgressRecord[];
+  achievementRows: AchievementExportRow[];
+  monthKey?: string;
+  filterSummary?: string;
+}): void {
+  const {
+    profiles,
+    courses,
+    groups,
+    progressList,
+    achievementRows,
+    monthKey = getMonthKey(),
+    filterSummary,
+  } = params;
+
+  const wb = XLSX.utils.book_new();
+  const timersMap = buildLearnerTimersMap({
+    profiles,
+    courses,
+    groups,
+    progressList,
+    monthKey,
+  });
+
+  // Feuille 1 : Synthèse par apprenant (avec Timer 3h / mois & scores quiz)
+  const learnerProfiles = profiles.filter(
+    (p) => (p.role || 'apprenant').toLowerCase() === 'apprenant'
+  );
+
+  const synthHeaders = [
+    'Apprenant',
+    'Identifiant',
+    'Matricule',
+    'BU / Pôle',
+    'Fonction',
+    'Formations assignées',
+    'Formations validées',
+    'Taux de complétion (%)',
+    'Score moyen quiz (%)',
+    'Heures validées total (h)',
+    `Heures validées (${monthKey})`,
+    'Objectif mensuel (h)',
+    'Reste timer ce mois',
+    'Heures assignées en attente (h)',
+    'Alignement 3h/mois',
+  ];
+
+  const synthRows = learnerProfiles.map((p) => {
+    const timer = timersMap[p.id];
+    const pCoursesSet = new Set<number>();
+    groups.forEach((g) => {
+      if (
+        g.participants.some(
+          (pt) => pt.user_id === p.id || (p.username && pt.user_id === p.username)
+        )
+      ) {
+        pCoursesSet.add(g.coursId);
+      }
+    });
+    courses.forEach((c) => {
+      if ((!c.status || c.status === 'published') && c.visibility_mode === 'mandatory') {
+        pCoursesSet.add(c.id);
+      }
+    });
+
+    const pProgress = progressList.filter(
+      (r) => r.user_id === p.id || (p.username && r.user_id === p.username)
+    );
+    const completedList = pProgress.filter((r) => r.completed);
+    const scoredList = completedList.filter((r) => typeof r.score === 'number');
+    const avgScore =
+      scoredList.length > 0
+        ? Math.round(
+            scoredList.reduce((acc, r) => acc + Number(r.score || 0), 0) /
+              scoredList.length
+          )
+        : null;
+
+    const assignedCount = pCoursesSet.size;
+    const completedCount = completedList.length;
+    const completionRate =
+      assignedCount > 0
+        ? Math.min(100, Math.round((completedCount / assignedCount) * 100))
+        : completedCount > 0
+        ? 100
+        : 0;
+
+    const statusLabel =
+      timer.status === 'goal_reached'
+        ? 'Objectif 3h atteint'
+        : timer.status === 'aligned'
+        ? 'Aligné (cours suffisants)'
+        : `À compléter (+${formatHoursToHm(timer.missingAssignmentHours)})`;
+
+    return [
+      p.full_name || p.username,
+      p.username,
+      p.matricule || '',
+      p.bu || '',
+      p.fonction || '',
+      assignedCount,
+      completedCount,
+      completionRate,
+      avgScore !== null ? avgScore : '',
+      timer.completedAllTimeHours,
+      timer.completedThisMonthHours,
+      MONTHLY_GOAL_HOURS,
+      formatHoursToHm(timer.remainingTimerHours),
+      timer.assignedPendingHours,
+      statusLabel,
+    ];
+  });
+
+  const wsSynth = XLSX.utils.aoa_to_sheet([
+    ['SYNTHÈSE RÉALISATIONS & TIMER 3H/MOIS — CONNECTEO LEARNING'],
+    [
+      `Export généré le ${new Date().toLocaleString('fr-FR')}${
+        filterSummary ? ` · Filtres : ${filterSummary}` : ''
+      }`,
+    ],
+    [],
+    synthHeaders,
+    ...synthRows,
+  ]);
+  wsSynth['!cols'] = [
+    { wch: 24 },
+    { wch: 16 },
+    { wch: 14 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 20 },
+    { wch: 18 },
+    { wch: 20 },
+    { wch: 20 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 22 },
+    { wch: 26 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsSynth, 'Synthèse Apprenants');
+
+  // Feuille 2 : Détail des réalisations filtrées
+  const detailHeaders = [
+    'Apprenant',
+    'Identifiant',
+    'Matricule',
+    'BU / Pôle',
+    'Fonction',
+    'Formation',
+    'Thématique',
+    'Niveau',
+    'Durée',
+    'Durée (h)',
+    'Groupe / Session',
+    'Statut',
+    'Score quiz (%)',
+    'Date de validation',
+  ];
+
+  const detailRows = achievementRows.map((r) => [
+    r.learnerName,
+    r.username,
+    r.matricule,
+    r.bu,
+    r.fonction,
+    r.courseTitle,
+    r.theme,
+    r.niveau,
+    r.duree,
+    Math.round(parseDurationHours(r.duree) * 100) / 100,
+    r.groupName || '—',
+    r.status === 'completed'
+      ? 'Terminé'
+      : r.status === 'inprogress'
+      ? 'En cours'
+      : 'Non commencé',
+    r.score !== null ? r.score : '',
+    r.completedAt ? new Date(r.completedAt).toLocaleString('fr-FR') : '—',
+  ]);
+
+  const wsDetail = XLSX.utils.aoa_to_sheet([
+    ['DÉTAIL DES RÉALISATIONS APPRENANTS — CONNECTEO LEARNING'],
+    [`Export du ${new Date().toLocaleString('fr-FR')}`],
+    [],
+    detailHeaders,
+    ...detailRows,
+  ]);
+  wsDetail['!cols'] = [
+    { wch: 24 },
+    { wch: 16 },
+    { wch: 14 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 30 },
+    { wch: 18 },
+    { wch: 10 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 22 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 22 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsDetail, 'Détail Réalisations');
+
+  // Feuille 3 : Cohortes & Groupes
+  const groupHeaders = [
+    'Groupe / Session',
+    'Formation',
+    'Thématique',
+    'Date début',
+    'Date fin',
+    'Participants',
+    'Terminés',
+    'Taux complétion (%)',
+    'Score moyen quiz (%)',
+  ];
+
+  const groupRows = groups.map((g) => {
+    const course = courses.find((c) => c.id === g.coursId);
+    const partProgs = g.participants.map((pt) => {
+      const prof = profiles.find((pr) => pr.id === pt.user_id || pr.username === pt.user_id);
+      return progressList.find(
+        (r) =>
+          r.course_id === g.coursId &&
+          (r.user_id === pt.user_id || (prof?.username && r.user_id === prof.username))
+      );
+    });
+    const done = partProgs.filter((pr) => pr?.completed).length;
+    const total = g.participants.length;
+    const rate = total > 0 ? Math.round((done / total) * 100) : 0;
+    const scored = partProgs.filter((pr) => pr?.completed && typeof pr.score === 'number');
+    const avg =
+      scored.length > 0
+        ? Math.round(
+            scored.reduce((s, pr) => s + Number(pr?.score || 0), 0) / scored.length
+          )
+        : null;
+
+    return [
+      g.nom,
+      course?.title || `Cours #${g.coursId}`,
+      course?.theme || '',
+      g.dateDebut || '',
+      g.dateFin || '',
+      total,
+      done,
+      rate,
+      avg !== null ? avg : '',
+    ];
+  });
+
+  const wsGroups = XLSX.utils.aoa_to_sheet([
+    ['SUIVI PAR GROUPE ASSIGNÉ — CONNECTEO LEARNING'],
+    [`Export du ${new Date().toLocaleString('fr-FR')}`],
+    [],
+    groupHeaders,
+    ...groupRows,
+  ]);
+  wsGroups['!cols'] = [
+    { wch: 24 },
+    { wch: 30 },
+    { wch: 18 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 20 },
+    { wch: 20 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsGroups, 'Cohortes & Groupes');
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  XLSX.writeFile(wb, `Connecteo_Realisations_Apprenants_${dateStr}.xlsx`);
+}

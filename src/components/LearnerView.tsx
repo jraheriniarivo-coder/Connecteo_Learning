@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Search,
   ArrowLeft,
@@ -15,11 +15,19 @@ import {
   Zap,
   GraduationCap,
   ArrowRight,
+  Timer,
+  CheckCircle2,
+  BarChart3,
 } from 'lucide-react';
 import type { Course, ProgressRecord, UserSession } from '../types';
 import { downloadCourseCertificatePng } from '../lib/certificate';
 import { ActivityChart } from './ActivityChart';
 import { APP_STRINGS, parseDurationHours, type AppLanguage } from '../lib/i18n';
+import {
+  computeLearnerMonthlyTimer,
+  formatHoursToHm,
+  getEndOfMonthCountdown,
+} from '../lib/learningTimer';
 
 export type LearnerTab = 'dashboard' | 'catalogue' | 'mes-formations';
 
@@ -76,6 +84,16 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   const [requestReason, setRequestReason] = useState('');
   const [requestSubmitting, setRequestSubmitting] = useState(false);
   const [requestMsg, setRequestMsg] = useState('');
+
+  // Live countdown to end of month for the 3h/month goal timer
+  const [countdown, setCountdown] = useState(() => getEndOfMonthCountdown());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setCountdown(getEndOfMonthCountdown());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const publishedCourses = useMemo(
     () => courses.filter((c) => !c.status || c.status === 'published'),
@@ -141,6 +159,47 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     4: 'Avancé',
     5: 'Expert',
   };
+
+  const monthlyTimer = useMemo(
+    () =>
+      computeLearnerMonthlyTimer({
+        username: user.username,
+        courses: publishedCourses,
+        groups: [],
+        progressList: learnerProgress,
+        enrolledCourseIds: userEnrollments,
+        includeMandatory: true,
+      }),
+    [user.username, publishedCourses, learnerProgress, userEnrollments]
+  );
+
+  // Parcours + résultats aux quiz par cours pour affichage sur le tableau de bord
+  const courseQuizOverview = useMemo(() => {
+    const map = new Map<number, Course>();
+    myCourses.forEach((c) => map.set(c.id, c));
+    learnerProgress.forEach((rec) => {
+      if (!map.has(rec.course_id)) {
+        const found = publishedCourses.find((c) => c.id === rec.course_id);
+        if (found) map.set(found.id, found);
+      }
+    });
+    return Array.from(map.values()).map((c) => {
+      const rec = learnerProgress.find((p) => p.course_id === c.id);
+      const completed = c.progress === 100 || Boolean(rec?.completed);
+      const score =
+        typeof rec?.score === 'number'
+          ? rec.score
+          : typeof c.score === 'number'
+          ? c.score
+          : null;
+      return {
+        course: c,
+        completed,
+        score,
+        completedAt: rec?.completed_at || null,
+      };
+    });
+  }, [myCourses, learnerProgress, publishedCourses]);
 
   const themeStats = useMemo(() => {
     return THEMES.filter((th) => th !== 'Toutes').map((theme) => {
@@ -394,6 +453,103 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
             </article>
           </section>
 
+          {/* Timer Objectif Mensuel 3h / mois */}
+          <section className="connecteo-panel p-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <span className="w-10 h-10 rounded-xl bg-[#e7f7f5] text-[#087d7a] flex items-center justify-center shrink-0">
+                  <Timer className="w-5 h-5" />
+                </span>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                      Timer objectif mensuel : 3h 00 / mois
+                    </h2>
+                    <span
+                      className={`px-2 py-0.5 rounded-[5px] text-[10px] font-bold ${
+                        monthlyTimer.status === 'goal_reached'
+                          ? 'bg-[#e7f7ef] text-[#26845c]'
+                          : monthlyTimer.status === 'aligned'
+                          ? 'bg-[#e8f8f6] text-[#087c78]'
+                          : 'bg-[#fff2e4] text-[#bc7545]'
+                      }`}
+                    >
+                      {monthlyTimer.status === 'goal_reached'
+                        ? 'Objectif 3h atteint'
+                        : monthlyTimer.status === 'aligned'
+                        ? 'Parcours aligné sur 3h'
+                        : `Compléter avec +${formatHoursToHm(monthlyTimer.missingAssignmentHours)}`}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#71818a] mt-0.5 capitalize">
+                    Période : {monthlyTimer.monthLabel} · Heures alignées avec vos formations affectées et obligatoires
+                  </p>
+                </div>
+              </div>
+
+              {/* Compte à rebours fin de mois */}
+              <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#f6f9fa] border border-[#e5ecee]">
+                <span className="text-[11px] font-semibold text-[#64777f]">
+                  Fin de période :
+                </span>
+                <span className="font-mono-tabular text-xs font-extrabold text-[#172b36]">
+                  {countdown.days}j {String(countdown.hours).padStart(2, '0')}h{' '}
+                  {String(countdown.minutes).padStart(2, '0')}m{' '}
+                  {String(countdown.seconds).padStart(2, '0')}s
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-[#fbfdfd] border border-[#e5ecee]">
+                <p className="text-[11px] text-[#71818a]">Validées ce mois-ci</p>
+                <p className="font-display text-lg font-extrabold text-[#172b36] mt-0.5 tabular-nums">
+                  {formatHoursToHm(monthlyTimer.completedThisMonthHours)}
+                  <span className="text-xs font-semibold text-[#71818a] ml-1">/ 3h 00</span>
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#fbfdfd] border border-[#e5ecee]">
+                <p className="text-[11px] text-[#71818a]">Reste dans votre timer</p>
+                <p className="font-display text-lg font-extrabold text-[#087c78] mt-0.5 tabular-nums">
+                  {monthlyTimer.remainingTimerHours > 0
+                    ? formatHoursToHm(monthlyTimer.remainingTimerHours)
+                    : '0h 00 (Atteint)'}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#fbfdfd] border border-[#e5ecee]">
+                <p className="text-[11px] text-[#71818a]">Cours assignés en attente</p>
+                <p className="font-display text-lg font-extrabold text-[#172b36] mt-0.5 tabular-nums">
+                  {formatHoursToHm(monthlyTimer.assignedPendingHours)}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-[#fbfdfd] border border-[#e5ecee]">
+                <p className="text-[11px] text-[#71818a]">Couverture de l&apos;objectif</p>
+                <p className="font-display text-lg font-extrabold text-[#172b36] mt-0.5 tabular-nums">
+                  {monthlyTimer.coveragePct}%
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-3 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-[#71818a] tabular-nums">
+                <span>Progression réalisée ce mois ({monthlyTimer.progressPct}%)</span>
+                <span>
+                  Total planifié + validé : {formatHoursToHm(monthlyTimer.totalCoveredHours)} / 3h 00
+                </span>
+              </div>
+              <div className="relative h-2.5 rounded-full bg-[#edf2f3] overflow-hidden">
+                <div
+                  className="absolute inset-y-0 left-0 bg-[#b6e7e3] rounded-full transition-all"
+                  style={{ width: `${monthlyTimer.coveragePct}%` }}
+                />
+                <div
+                  className="absolute inset-y-0 left-0 bg-[#00afa9] rounded-full transition-all"
+                  style={{ width: `${monthlyTimer.progressPct}%` }}
+                />
+              </div>
+            </div>
+          </section>
+
           {/* Activité d'apprentissage + Avancement par thématique */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
             <div className="xl:col-span-7">
@@ -502,8 +658,18 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
 
                         <div>
                           <div className="flex items-center justify-between text-[11px] text-[#71818a] mb-1.5 tabular-nums">
-                            <span>{pct === 100 ? 'Terminé' : pct > 0 ? 'En cours' : 'À démarrer'}</span>
-                            <strong className="text-[#172b36]">{pct}%</strong>
+                            <span>
+                              {pct === 100
+                                ? course.score != null
+                                  ? `Terminé · Quiz ${course.score}%`
+                                  : 'Terminé'
+                                : pct > 0
+                                ? 'En cours'
+                                : 'À démarrer'}
+                            </span>
+                            <strong className="text-[#172b36]">
+                              {course.score != null ? `${course.score}%` : `${pct}%`}
+                            </strong>
                           </div>
                           <div className="h-1.5 rounded-full bg-[#edf2f3] overflow-hidden">
                             <div
@@ -529,6 +695,108 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         </div>
                       </div>
                     </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Résultats des quiz par cours — Visibilité du parcours */}
+          <section className="connecteo-panel p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="w-8 h-8 rounded-lg bg-[#e8f8f6] text-[#087c78] flex items-center justify-center">
+                  <BarChart3 className="w-4 h-4" />
+                </span>
+                <div>
+                  <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                    Résultats aux quiz &amp; progression de mon parcours
+                  </h2>
+                  <p className="text-xs text-[#71818a]">
+                    Chaque quiz validé affiche son pourcentage de réussite pour visualiser votre avancée
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-bold text-[#087c78] tabular-nums">
+                {courseQuizOverview.filter((item) => item.score !== null).length} /{' '}
+                {courseQuizOverview.length} quiz noté(s)
+              </span>
+            </div>
+
+            {courseQuizOverview.length === 0 ? (
+              <p className="text-xs text-[#71818a] py-4 text-center">
+                Aucun cours dans votre parcours pour le moment.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {courseQuizOverview.map(({ course, completed, score }) => {
+                  const quizPct = score !== null ? score : completed ? 100 : 0;
+                  const barColor =
+                    score === null
+                      ? 'bg-[#d5e0e2]'
+                      : score >= 80
+                      ? 'bg-[#00afa9]'
+                      : score >= 60
+                      ? 'bg-[#ffa900]'
+                      : 'bg-[#e67e22]';
+
+                  return (
+                    <div
+                      key={course.id}
+                      className="p-3.5 rounded-xl border border-[#e5ecee] bg-[#fbfdfd] flex flex-col gap-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#172b36] truncate">
+                            {course.title}
+                          </p>
+                          <p className="text-[11px] text-[#71818a] mt-0.5">
+                            {course.theme} · {course.duree}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-[5px] text-[10px] font-bold shrink-0 tabular-nums ${
+                            score !== null
+                              ? score >= 80
+                                ? 'bg-[#e7f7ef] text-[#26845c]'
+                                : 'bg-[#fff2e4] text-[#bc7545]'
+                              : completed
+                              ? 'bg-[#e8f8f6] text-[#087c78]'
+                              : 'bg-[#eef3f4] text-[#64767e]'
+                          }`}
+                        >
+                          {score !== null
+                            ? `Quiz : ${score}%`
+                            : completed
+                            ? 'Validé (100%)'
+                            : 'Quiz à passer'}
+                        </span>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="h-2 rounded-full bg-[#edf2f3] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${barColor}`}
+                            style={{ width: `${quizPct}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-[#71818a]">
+                          <span className="inline-flex items-center gap-1">
+                            {completed && (
+                              <CheckCircle2 className="w-3 h-3 text-[#26845c]" />
+                            )}
+                            {completed ? 'Module terminé' : 'En attente de validation'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onLaunchCourse(course)}
+                            className="font-bold text-[#087c78] hover:underline cursor-pointer"
+                          >
+                            {completed ? 'Revoir' : 'Passer le quiz →'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   );
                 })}
               </div>

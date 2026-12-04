@@ -4,6 +4,7 @@ import {
   BookOpen,
   Users,
   BarChart3,
+  FileSpreadsheet,
   Compass,
   GraduationCap,
   Bell,
@@ -36,6 +37,7 @@ const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   cours: BookOpen,
   utilisateurs: Users,
   resultats: BarChart3,
+  extractions: FileSpreadsheet,
   dashboard: LayoutGrid,
   catalogue: Compass,
   'mes-formations': GraduationCap,
@@ -58,6 +60,10 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
 }) => {
   const t = APP_STRINGS[lang];
   const initials = getInitials(user.name);
+  const canManage = user.role === 'admin' || user.role === 'formateur';
+  const managementSpaceLabel = user.role === 'formateur' ? t.trainerSpace : t.adminSpace;
+  const switchToManagementLabel =
+    user.role === 'formateur' ? t.switchToTrainer : t.switchToAdmin;
 
   const sidebarBody = (
     <div className="h-full flex flex-col bg-white border-r border-[#e5ecee] px-4 pt-6 pb-4">
@@ -183,7 +189,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               {user.name}
             </strong>
             <small className="block text-[10px] text-[#71818a] truncate">
-              {workspaceMode === 'admin' ? t.adminSpace : t.learnerSpace}
+              {workspaceMode === 'admin' ? managementSpaceLabel : t.learnerSpace}
             </small>
             <span className="block text-[9px] font-semibold text-[#087d7a] mt-0.5 truncate">
               {t.tagline}
@@ -191,7 +197,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           </div>
         </div>
 
-        {user.role === 'admin' && onSwitchWorkspace && (
+        {canManage && onSwitchWorkspace && (
           <button
             type="button"
             onClick={() => {
@@ -202,7 +208,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           >
             <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">
-              {workspaceMode === 'admin' ? t.switchToLearner : t.switchToAdmin}
+              {workspaceMode === 'admin' ? t.switchToLearner : switchToManagementLabel}
             </span>
           </button>
         )}

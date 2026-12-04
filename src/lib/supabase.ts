@@ -335,10 +335,17 @@ export async function ensureUserProfile(user: {
     }
   }
 
+  const normalizedRole =
+    user.role === 'admin'
+      ? 'admin'
+      : user.role === 'formateur'
+      ? 'formateur'
+      : 'apprenant';
+
   const { data: created, error: createErr } = await saveUserProfileResilient({
     username: user.username,
     full_name: user.name || user.username,
-    role: user.role === 'admin' ? 'admin' : 'apprenant',
+    role: normalizedRole,
   });
 
   if (createErr) {

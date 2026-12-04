@@ -1,10 +1,21 @@
 import React, { useEffect, useState } from 'react';
-import { X, Upload, Download, Plus, Trash2, FileCode2, Layers } from 'lucide-react';
+import {
+  X,
+  Upload,
+  Download,
+  Plus,
+  Trash2,
+  FileCode2,
+  Layers,
+  Presentation,
+  RefreshCw,
+} from 'lucide-react';
 import type {
   Course,
   CourseModule,
   CourseTheme,
   CourseType,
+  InteractiveFormat,
   QuizQuestion,
   VisibilityMode,
 } from '../types';
@@ -13,6 +24,12 @@ import {
   parseCourseFromHtml,
   type ParsedHtmlCourse,
 } from '../lib/htmlCourseParser';
+import {
+  buildInteractiveCourseHtml,
+  generateQuizProposals,
+  parsePresentationOrPdf,
+  type ExtractedSlide,
+} from '../lib/documentToInteractiveCourse';
 import { saveCourseResilient } from '../lib/supabase';
 
 interface CourseModalProps {
@@ -47,7 +64,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
   onClose,
   onSaved,
 }) => {
-  const [mode, setMode] = useState<'manual' | 'html'>('manual');
+  const [mode, setMode] = useState<'manual' | 'html' | 'doc'>('manual');
   const [editId, setEditId] = useState<number | null>(null);
 
   // Metadata fields
@@ -76,6 +93,15 @@ export const CourseModal: React.FC<CourseModalProps> = ({
   const [parsedPreview, setParsedPreview] = useState<ParsedHtmlCourse | null>(null);
   const [allowOverride, setAllowOverride] = useState(false);
 
+  // PPT / PDF import & conversion state
+  const [docFileName, setDocFileName] = useState('');
+  const [docParsing, setDocParsing] = useState(false);
+  const [docFormat, setDocFormat] = useState<InteractiveFormat>('slides');
+  const [docSlides, setDocSlides] = useState<ExtractedSlide[]>([]);
+  const [docQuizProposals, setDocQuizProposals] = useState<
+    Array<QuizQuestion & { enabled: boolean }>
+  >([]);
+
   // Feedback
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -86,6 +112,11 @@ export const CourseModal: React.FC<CourseModalProps> = ({
     setErrorMsg('');
     setInfoMsg('');
     setAllowOverride(false);
+    setDocFileName('');
+    setDocParsing(false);
+    setDocSlides([]);
+    setDocQuizProposals([]);
+    setDocFormat('slides');
 
     if (editingCourse) {
       setEditId(editingCourse.id);
@@ -191,6 +222,59 @@ export const CourseModal: React.FC<CourseModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleDocFileSelected = async (file: File | undefined) => {
+    if (!file) return;
+    setErrorMsg('');
+    setInfoMsg('');
+    setDocParsing(true);
+    try {
+      const extracted = await parsePresentationOrPdf(file);
+      setDocFileName(extracted.fileName);
+      setDocSlides(extracted.slides);
+      setDocQuizProposals(
+        extracted.proposedQuiz.map((q) => ({ ...q, enabled: true }))
+      );
+
+      setTitle(extracted.suggestedTitle);
+      setDescription(extracted.suggestedDescription);
+      setTheme(extracted.suggestedTheme);
+      setDuree(extracted.suggestedDuree);
+      setSyllabusText(extracted.suggestedSyllabus.join('\n'));
+      setColor('#00afa9');
+
+      setInfoMsg(
+        `Document "${extracted.fileName}" converti : ${extracted.slides.length} chapitre(s) extrait(s) et ${extracted.proposedQuiz.length} question(s) de quiz proposées.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de convertir ce fichier PPT ou PDF.'
+      );
+    } finally {
+      setDocParsing(false);
+    }
+  };
+
+  const handleRegenerateDocQuiz = () => {
+    if (docSlides.length === 0) return;
+    const regenerated = generateQuizProposals(docSlides, title || docFileName);
+    setDocQuizProposals(regenerated.map((q) => ({ ...q, enabled: true })));
+  };
+
+  const handleAddDocQuizQuestion = () => {
+    setDocQuizProposals((prev) => [
+      ...prev,
+      {
+        type: 'qcm_single',
+        question: 'Nouvelle question de validation',
+        options: ['Bonne réponse', 'Autre proposition'],
+        correct: 0,
+        enabled: true,
+      },
+    ]);
+  };
+
   // Modules manipulation helpers
   const addSection = () =>
     setModules((prev) => [...prev, { type: 'section', title: '', content: '' }]);
@@ -252,6 +336,11 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       return;
     }
 
+    if (mode === 'doc' && docSlides.length === 0) {
+      setErrorMsg('Veuillez importer un fichier PPT, PPTX ou PDF à convertir.');
+      return;
+    }
+
     const finalTitle = title.trim();
     const finalDescription = description.trim();
     const finalDuree = duree.trim();
@@ -261,12 +350,36 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       return;
     }
 
+    let generatedDocHtml: string | null = null;
+    if (mode === 'doc') {
+      const activeQuiz: QuizQuestion[] = docQuizProposals
+        .filter((q) => q.enabled && q.question.trim())
+        .map(({ type: qType, question, options, correct }) => ({
+          type: qType,
+          question: question.trim(),
+          options: options.map((o) => o.trim()).filter(Boolean),
+          correct,
+        }));
+
+      generatedDocHtml = buildInteractiveCourseHtml({
+        title: finalTitle || 'Formation interactive Connecteo',
+        description: finalDescription || 'Parcours interactif converti avec quiz de validation.',
+        theme,
+        niveau: Number(niveau) || 1,
+        duree: finalDuree || '30 min',
+        accentColor: color,
+        format: docFormat,
+        slides: docSlides,
+        quiz: activeQuiz,
+      });
+    }
+
     setSaving(true);
     const status = action === 'save' || action === 'save_quit' ? 'draft' : 'published';
 
     const payload: Record<string, unknown> = {
-      title: finalTitle || 'Module HTML',
-      description: finalDescription || 'Module interactif HTML',
+      title: finalTitle || 'Module interactif Connecteo',
+      description: finalDescription || 'Module interactif Connecteo',
       theme,
       niveau: Number(niveau) || 1,
       duree: finalDuree || '30 min',
@@ -277,7 +390,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean),
-      modules: mode === 'html' ? [] : modules,
+      modules: mode === 'html' || mode === 'doc' ? [] : modules,
       status,
       visibility_mode: visibilityMode,
       availability_date: availabilityDate || null,
@@ -288,7 +401,9 @@ export const CourseModal: React.FC<CourseModalProps> = ({
           : null,
     };
 
-    if (mode === 'html' && htmlContent) {
+    if (mode === 'doc' && generatedDocHtml) {
+      payload.html_content = generatedDocHtml;
+    } else if (mode === 'html' && htmlContent) {
       payload.html_content = htmlContent;
     } else if (mode === 'manual' && !htmlContent) {
       payload.html_content = null;
@@ -325,7 +440,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
               {editId ? `Modifier le cours : ${title || 'Sans titre'}` : 'Nouveau cours'}
             </h3>
             <p className="text-xs text-[#6f7d81]">
-              Choisissez la création guidée ou l&apos;import direct d&apos;un package HTML autonome.
+              Création manuelle, import HTML autonome ou conversion interactive PPT / PDF avec quiz.
             </p>
           </div>
           <button
@@ -340,7 +455,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
 
         {/* Mode Switcher */}
         <div className="px-6 pt-4 pb-2 border-b border-[#edf3f4] bg-white">
-          <div className="inline-flex p-1 rounded-lg bg-[#eef4f5] border border-[#dce7e9]">
+          <div className="inline-flex flex-wrap p-1 rounded-lg bg-[#eef4f5] border border-[#dce7e9] gap-1">
             <button
               type="button"
               onClick={() => setMode('manual')}
@@ -352,6 +467,18 @@ export const CourseModal: React.FC<CourseModalProps> = ({
             >
               <Layers className="w-3.5 h-3.5" />
               <span>Création manuelle</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('doc')}
+              className={`px-4 py-2 rounded-md text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                mode === 'doc'
+                  ? 'bg-white text-[#096475] shadow-xs'
+                  : 'text-[#66757a] hover:text-[#243238]'
+              }`}
+            >
+              <Presentation className="w-3.5 h-3.5" />
+              <span>Import PPT / PDF interactif</span>
             </button>
             <button
               type="button"
@@ -378,6 +505,256 @@ export const CourseModal: React.FC<CourseModalProps> = ({
           {infoMsg && (
             <div className="p-3.5 rounded-lg bg-[#edf8f7] border border-[#bce5e2] text-sm font-semibold text-[#096475]">
               {infoMsg}
+            </div>
+          )}
+
+          {/* MODE IMPORT PPT / PDF INTERACTIF */}
+          {mode === 'doc' && (
+            <div className="space-y-5">
+              <div className="rounded-xl border border-dashed border-[#00afa9] bg-[#f6fbfb] p-6 space-y-4">
+                <div className="space-y-1">
+                  <h4 className="text-sm font-bold text-[#096475]">
+                    Convertir un support PowerPoint (.pptx, .ppt) ou PDF en cours interactif Connecteo
+                  </h4>
+                  <p className="text-xs text-[#5d6c71]">
+                    Le document est converti automatiquement au format HTML interactif suivant la charte Connecteo avec propositions de quiz de validation.
+                  </p>
+                </div>
+
+                <label className="flex items-center justify-center gap-2.5 h-12 px-4 rounded-lg border border-[#cfe0e2] bg-white hover:border-[#00afa9] text-sm font-semibold text-[#096475] cursor-pointer transition-colors">
+                  <Upload className="w-4 h-4" />
+                  <span>
+                    {docParsing
+                      ? 'Analyse et conversion du support en cours...'
+                      : docFileName
+                      ? `Support converti : ${docFileName} (${docSlides.length} chapitre(s))`
+                      : 'Sélectionner un fichier .pptx, .ppt ou .pdf'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".pdf,.pptx,.ppt"
+                    disabled={docParsing}
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleDocFileSelected(e.target.files?.[0]);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+
+                {/* Choix du format d'interactivité */}
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-[#243238]">
+                    Format d&apos;interactivité Connecteo
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {(
+                      [
+                        {
+                          id: 'slides',
+                          label: 'Diaporama interactif',
+                          desc: 'Navigation étape par étape avec barre de progression',
+                        },
+                        {
+                          id: 'tabs',
+                          label: 'Modules par onglets',
+                          desc: 'Sommaire latéral cliquable et validation par chapitre',
+                        },
+                        {
+                          id: 'accordion',
+                          label: 'Fiches mémo dépliables',
+                          desc: 'Accordéons synthétiques avec suivi de lecture',
+                        },
+                      ] as const
+                    ).map((fmt) => {
+                      const active = docFormat === fmt.id;
+                      return (
+                        <button
+                          key={fmt.id}
+                          type="button"
+                          onClick={() => setDocFormat(fmt.id)}
+                          className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#e8f8f6] border-[#00afa9] text-[#096475]'
+                              : 'bg-white border-[#dce7e9] text-[#46575c] hover:border-[#00afa9]'
+                          }`}
+                        >
+                          <p className="text-xs font-bold">{fmt.label}</p>
+                          <p className="text-[11px] opacity-80 mt-0.5 leading-snug">
+                            {fmt.desc}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {docSlides.length > 0 && (
+                <>
+                  {/* Aperçu des chapitres extraits */}
+                  <div className="rounded-xl border border-[#dce7e9] bg-white p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#edf3f4] pb-3">
+                      <div>
+                        <h4 className="text-sm font-bold text-[#096475]">
+                          Structure extraite ({docSlides.length} chapitre(s))
+                        </h4>
+                        <p className="text-xs text-[#6f7d81]">
+                          Durée estimée : {duree || '30 min'} · Thématique suggérée : {theme}
+                        </p>
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#096475] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={allowOverride}
+                          onChange={(e) => setAllowOverride(e.target.checked)}
+                          className="accent-[#00afa9]"
+                        />
+                        <span>Ajuster titre / durée / visibilité</span>
+                      </label>
+                    </div>
+
+                    <div className="max-h-44 overflow-y-auto divide-y divide-[#f0f3f4] text-xs">
+                      {docSlides.map((s) => (
+                        <div key={s.index} className="py-2 flex items-start justify-between gap-3">
+                          <span className="font-semibold text-[#172b36]">
+                            {s.index}. {s.title}
+                          </span>
+                          <span className="text-[#71818a] shrink-0 tabular-nums">
+                            {s.points.length} point(s)
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Propositions de quiz de validation */}
+                  <div className="rounded-xl border border-[#dce7e9] bg-[#fbfdfd] p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h4 className="text-sm font-bold text-[#096475]">
+                          Propositions de quiz de validation ({docQuizProposals.filter((q) => q.enabled).length} active(s))
+                        </h4>
+                        <p className="text-xs text-[#6f7d81]">
+                          Chaque score obtenu sur ce quiz alimentera automatiquement le pourcentage sur le tableau de bord apprenant.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleRegenerateDocQuiz}
+                          className="h-8 px-3 rounded-lg border border-[#d6ecea] bg-white hover:bg-[#e8f8f6] text-[#096475] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Régénérer</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleAddDocQuizQuestion}
+                          className="h-8 px-3 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Question</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-3">
+                      {docQuizProposals.map((q, qIdx) => (
+                        <div
+                          key={qIdx}
+                          className={`p-3.5 rounded-lg border space-y-2.5 ${
+                            q.enabled
+                              ? 'bg-white border-[#dce7e9]'
+                              : 'bg-[#f4f7f8] border-[#e5ecee] opacity-60'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="inline-flex items-center gap-2 text-xs font-bold text-[#172b36] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={q.enabled}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setDocQuizProposals((prev) =>
+                                    prev.map((item, i) =>
+                                      i === qIdx ? { ...item, enabled: checked } : item
+                                    )
+                                  );
+                                }}
+                                className="accent-[#00afa9]"
+                              />
+                              <span>Question {qIdx + 1}</span>
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDocQuizProposals((prev) =>
+                                  prev.filter((_, i) => i !== qIdx)
+                                )
+                              }
+                              className="text-xs text-[#c0392b] hover:underline cursor-pointer"
+                            >
+                              Supprimer
+                            </button>
+                          </div>
+
+                          <input
+                            type="text"
+                            value={q.question}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setDocQuizProposals((prev) =>
+                                prev.map((item, i) =>
+                                  i === qIdx ? { ...item, question: val } : item
+                                )
+                              );
+                            }}
+                            className="w-full h-9 px-3 rounded-lg border border-[#dce7e9] text-xs font-semibold"
+                          />
+
+                          <div className="space-y-1.5">
+                            {q.options.map((opt, optIdx) => (
+                              <div key={optIdx} className="flex items-center gap-2">
+                                <input
+                                  type="radio"
+                                  name={`doc-quiz-correct-${qIdx}`}
+                                  checked={Number(q.correct) === optIdx}
+                                  onChange={() => {
+                                    setDocQuizProposals((prev) =>
+                                      prev.map((item, i) =>
+                                        i === qIdx ? { ...item, correct: optIdx } : item
+                                      )
+                                    );
+                                  }}
+                                  title="Bonne réponse"
+                                  className="accent-[#00afa9]"
+                                />
+                                <input
+                                  type="text"
+                                  value={opt}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setDocQuizProposals((prev) =>
+                                      prev.map((item, i) => {
+                                        if (i !== qIdx) return item;
+                                        const nextOpts = [...item.options];
+                                        nextOpts[optIdx] = val;
+                                        return { ...item, options: nextOpts };
+                                      })
+                                    );
+                                  }}
+                                  className="flex-1 h-8 px-2.5 rounded border border-[#dce7e9] text-xs"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -488,7 +865,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
             </div>
           )}
 
-          {/* CHAMPS MÉTADONNÉES (Mode manuel OU ajustement optionnel en mode HTML) */}
+          {/* CHAMPS MÉTADONNÉES (Mode manuel OU ajustement optionnel en mode HTML / PPT-PDF) */}
           {(mode === 'manual' || allowOverride) && (
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

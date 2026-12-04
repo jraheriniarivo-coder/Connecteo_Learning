@@ -2,6 +2,7 @@ import React from 'react';
 import { X, Download, CheckCircle2, Clock } from 'lucide-react';
 import type { Profile } from '../types';
 import { exportLearnerSummaryCsv } from '../lib/exportCsv';
+import { formatHoursToHm, type LearnerMonthlyTimer } from '../lib/learningTimer';
 
 export interface LearnerAssignmentItem {
   courseId: number;
@@ -19,12 +20,14 @@ export interface LearnerAssignmentItem {
 interface LearnerProfileDrawerProps {
   profile: Profile | null;
   items: LearnerAssignmentItem[];
+  monthlyTimer?: LearnerMonthlyTimer;
   onClose: () => void;
 }
 
 export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
   profile,
   items,
+  monthlyTimer,
   onClose,
 }) => {
   if (!profile) return null;
@@ -68,25 +71,73 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
         </div>
 
         {/* Summary metrics */}
-        <div className="px-6 py-4 border-b border-[#edf3f4] grid grid-cols-3 gap-3 bg-white">
-          <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
-            <p className="text-[11px] font-semibold text-[#6f7d81]">Assignées</p>
-            <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
-              {items.length}
-            </p>
+        <div className="px-6 py-4 border-b border-[#edf3f4] space-y-3 bg-white">
+          <div className="grid grid-cols-3 gap-3">
+            <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
+              <p className="text-[11px] font-semibold text-[#6f7d81]">Assignées</p>
+              <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
+                {items.length}
+              </p>
+            </div>
+            <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
+              <p className="text-[11px] font-semibold text-[#6f7d81]">Terminées</p>
+              <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
+                {completedCount} / {items.length}
+              </p>
+            </div>
+            <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
+              <p className="text-[11px] font-semibold text-[#6f7d81]">Score moyen</p>
+              <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
+                {avgScore != null ? `${avgScore}%` : '—'}
+              </p>
+            </div>
           </div>
-          <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
-            <p className="text-[11px] font-semibold text-[#6f7d81]">Terminées</p>
-            <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
-              {completedCount} / {items.length}
-            </p>
-          </div>
-          <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
-            <p className="text-[11px] font-semibold text-[#6f7d81]">Score moyen</p>
-            <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
-              {avgScore != null ? `${avgScore}%` : '—'}
-            </p>
-          </div>
+
+          {monthlyTimer && (
+            <div className="p-3.5 rounded-xl border border-[#dce7e9] bg-[#f8fbfb] space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-[#172b36]">
+                  Timer mensuel ({monthlyTimer.monthLabel}) · Objectif 3h 00
+                </span>
+                <span
+                  className={`font-mono-tabular font-bold ${
+                    monthlyTimer.remainingTimerHours === 0
+                      ? 'text-[#16a34a]'
+                      : 'text-[#096475]'
+                  }`}
+                >
+                  {monthlyTimer.remainingTimerHours === 0
+                    ? 'Objectif atteint'
+                    : `Reste ${formatHoursToHm(monthlyTimer.remainingTimerHours)}`}
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-[#e5ecee] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#00afa9] transition-all"
+                  style={{ width: `${monthlyTimer.progressPct}%` }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5d6c71] tabular-nums">
+                <span>
+                  Réalisé ce mois :{' '}
+                  <strong className="text-[#172b36]">
+                    {formatHoursToHm(monthlyTimer.completedThisMonthHours)}
+                  </strong>
+                </span>
+                <span>
+                  En attente (assigné) :{' '}
+                  <strong className="text-[#172b36]">
+                    {formatHoursToHm(monthlyTimer.assignedPendingHours)}
+                  </strong>
+                </span>
+                {monthlyTimer.missingAssignmentHours > 0 && (
+                  <span className="font-bold text-[#d97706]">
+                    À affecter : +{formatHoursToHm(monthlyTimer.missingAssignmentHours)}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Assigned courses list */}

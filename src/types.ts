@@ -1,5 +1,7 @@
 export type UserRole = 'admin' | 'formateur' | 'apprenant';
 
+export type InteractiveFormat = 'slides' | 'tabs' | 'accordion';
+
 export interface UserSession {
   username: string;
   name: string;

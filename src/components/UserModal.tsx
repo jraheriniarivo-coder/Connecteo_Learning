@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import type { Profile } from '../types';
+import type { Profile, UserRole } from '../types';
 import { saveUserProfileResilient } from '../lib/supabase';
 
 interface UserModalProps {
   open: boolean;
   editingUser: Profile | null;
+  currentUserRole?: UserRole;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }
@@ -13,9 +14,12 @@ interface UserModalProps {
 export const UserModal: React.FC<UserModalProps> = ({
   open,
   editingUser,
+  currentUserRole = 'admin',
   onClose,
   onSaved,
 }) => {
+  const isTrainer = currentUserRole === 'formateur';
+
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -37,13 +41,17 @@ export const UserModal: React.FC<UserModalProps> = ({
       setBu(editingUser.bu || '');
       setFonction(editingUser.fonction || '');
       const normalizedRole = (editingUser.role || 'apprenant').toLowerCase();
-      setRole(
-        normalizedRole === 'admin'
-          ? 'admin'
-          : normalizedRole === 'formateur'
-          ? 'formateur'
-          : 'apprenant'
-      );
+      if (isTrainer) {
+        setRole('apprenant');
+      } else {
+        setRole(
+          normalizedRole === 'admin'
+            ? 'admin'
+            : normalizedRole === 'formateur'
+            ? 'formateur'
+            : 'apprenant'
+        );
+      }
     } else {
       setFullName('');
       setUsername('');
@@ -53,7 +61,7 @@ export const UserModal: React.FC<UserModalProps> = ({
       setFonction('');
       setRole('apprenant');
     }
-  }, [open, editingUser]);
+  }, [open, editingUser, isTrainer]);
 
   if (!open) return null;
 
@@ -66,6 +74,20 @@ export const UserModal: React.FC<UserModalProps> = ({
       return;
     }
 
+    if (
+      isTrainer &&
+      editingUser &&
+      ((editingUser.role || 'apprenant').toLowerCase() === 'admin' ||
+        (editingUser.role || 'apprenant').toLowerCase() === 'formateur')
+    ) {
+      setErrorMsg(
+        'En tant que formateur, vous ne pouvez modifier que des profils collaborateurs (apprenants).'
+      );
+      return;
+    }
+
+    const effectiveRole: 'apprenant' | 'formateur' | 'admin' = isTrainer ? 'apprenant' : role;
+
     setSaving(true);
     const payload: Record<string, unknown> = {
       full_name: fullName.trim(),
@@ -73,7 +95,7 @@ export const UserModal: React.FC<UserModalProps> = ({
       matricule: matricule.trim() || null,
       bu: bu.trim() || null,
       fonction: fonction.trim() || null,
-      role,
+      role: effectiveRole,
     };
 
     if (password.trim()) {
@@ -112,7 +134,9 @@ export const UserModal: React.FC<UserModalProps> = ({
               {editingUser ? 'Modifier le collaborateur' : 'Nouveau collaborateur'}
             </h3>
             <p className="text-xs text-[#6f7d81]">
-              Renseignez les informations du profil et ses droits d&apos;accès.
+              {isTrainer
+                ? 'Créez ou mettez à jour un profil collaborateur (statut Apprenant uniquement).'
+                : "Renseignez les informations du profil et ses droits d'accès."}
             </p>
           </div>
           <button
@@ -216,15 +240,16 @@ export const UserModal: React.FC<UserModalProps> = ({
             <div>
               <label className="block text-xs font-bold text-[#243238] mb-1">Rôle</label>
               <select
-                value={role}
+                value={isTrainer ? 'apprenant' : role}
+                disabled={isTrainer}
                 onChange={(e) =>
                   setRole(e.target.value as 'apprenant' | 'formateur' | 'admin')
                 }
-                className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm bg-white focus:outline-none focus:border-[#00afa9]"
+                className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm bg-white disabled:bg-[#f4f7f8] disabled:text-[#5d6c71] focus:outline-none focus:border-[#00afa9]"
               >
-                <option value="apprenant">Apprenant</option>
-                <option value="formateur">Formateur</option>
-                <option value="admin">Admin</option>
+                <option value="apprenant">Collaborateur (Apprenant)</option>
+                {!isTrainer && <option value="formateur">Formateur</option>}
+                {!isTrainer && <option value="admin">Admin</option>}
               </select>
             </div>
           </div>
@@ -242,7 +267,7 @@ export const UserModal: React.FC<UserModalProps> = ({
               disabled={saving}
               className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#096475] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
             >
-              {saving ? 'Enregistrement...' : editingUser ? 'Mettre à jour' : 'Créer l’utilisateur'}
+              {saving ? 'Enregistrement...' : editingUser ? 'Mettre à jour' : 'Créer le collaborateur'}
             </button>
           </div>
         </form>
