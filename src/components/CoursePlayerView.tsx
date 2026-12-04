@@ -17,11 +17,22 @@ interface CoursePlayerViewProps {
 
 function toEmbedUrl(url?: string): string {
   if (!url) return '';
-  const ytMatch = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([\w-]+)/);
+  const ytMatch = url.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([\w-]+)/i);
   if (ytMatch) return `https://www.youtube.com/embed/${ytMatch[1]}`;
-  const vimeoMatch = url.match(/vimeo\.com\/(\d+)/);
+  const vimeoMatch = url.match(/vimeo\.com\/(?:video\/)?(\d+)/i);
   if (vimeoMatch) return `https://player.vimeo.com/video/${vimeoMatch[1]}`;
+  const dmMatch = url.match(/(?:dailymotion\.com\/video\/|dai\.ly\/)([a-zA-Z0-9]+)/i);
+  if (dmMatch) return `https://www.dailymotion.com/embed/video/${dmMatch[1]}`;
   return url;
+}
+
+function isDirectVideoFile(url?: string): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  return (
+    trimmed.toLowerCase().startsWith('data:video/') ||
+    /\.(?:mp4|m4v|webm|mov|ogv)(?:[?#]|$)/i.test(trimmed)
+  );
 }
 
 export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
@@ -211,6 +222,8 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
         <iframe
           title={course.title}
           srcDoc={course.html_content || ''}
+          allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+          allowFullScreen
           className="w-full flex-1 border-0 bg-white min-h-[calc(100vh-3.5rem)]"
         />
       ) : (
@@ -253,12 +266,21 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
                   <>
                     <h2 className="text-lg font-bold text-[#096475]">Ressource vidéo</h2>
                     {mod.url ? (
-                      toEmbedUrl(mod.url).includes('embed') ||
-                      toEmbedUrl(mod.url).includes('player.vimeo') ? (
+                      isDirectVideoFile(mod.url) ? (
+                        <video
+                          controls
+                          playsInline
+                          preload="metadata"
+                          src={mod.url}
+                          className="w-full aspect-video rounded-lg bg-[#0d1c24] border border-[#e2ecee]"
+                        />
+                      ) : toEmbedUrl(mod.url).includes('embed') ||
+                        toEmbedUrl(mod.url).includes('player.vimeo') ? (
                         <div className="aspect-video w-full overflow-hidden rounded-lg border border-[#e2ecee]">
                           <iframe
                             title={`Vidéo ${mIdx + 1}`}
                             src={toEmbedUrl(mod.url)}
+                            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
                             allowFullScreen
                             className="w-full h-full border-0"
                           />

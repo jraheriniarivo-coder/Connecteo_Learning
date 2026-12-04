@@ -24,6 +24,17 @@ export interface ExtractedTextOverlayItem {
   text: string;
 }
 
+export interface ExtractedVideo {
+  id: string;
+  title: string;
+  fileName: string;
+  kind: 'embedded' | 'external';
+  mimeType: string;
+  src: string;
+  sizeBytes?: number;
+  posterDataUrl?: string;
+}
+
 export interface ExtractedSlide {
   index: number;
   title: string;
@@ -36,6 +47,7 @@ export interface ExtractedSlide {
   pageHeight?: number;
   textOverlay?: ExtractedTextOverlayItem[];
   embeddedImages?: string[];
+  videos?: ExtractedVideo[];
 }
 
 export interface ExtractedDocumentCourse {
@@ -47,6 +59,8 @@ export interface ExtractedDocumentCourse {
   suggestedDuree: string;
   suggestedSyllabus: string[];
   totalWords: number;
+  totalVideos: number;
+  videoWarnings?: string[];
   detectedBrandColor: string;
   detectedSecondaryColor: string;
   detectedLogos: string[];
@@ -57,9 +71,36 @@ export interface ExtractedDocumentCourse {
 const SAFE_DATA_IMAGE_RE =
   /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
 
+const SAFE_DATA_VIDEO_RE =
+  /^data:video\/(mp4|webm|ogg|quicktime|x-ms-wmv|x-msvideo|x-matroska);base64,[A-Za-z0-9+/=]+$/i;
+
+const MAX_INLINE_VIDEO_BYTES = 35 * 1024 * 1024;
+
 function sanitizeSafeImageUrl(url?: string): string | undefined {
   if (!url) return undefined;
   return SAFE_DATA_IMAGE_RE.test(url) ? url : undefined;
+}
+
+function sanitizeExternalHttpUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeSafeVideoUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  const trimmed = url.trim();
+  if (trimmed.toLowerCase().startsWith('data:video/')) {
+    return SAFE_DATA_VIDEO_RE.test(trimmed) ? trimmed : undefined;
+  }
+  return sanitizeExternalHttpUrl(trimmed);
 }
 
 function escapeHtml(text: string): string {
@@ -628,9 +669,56 @@ function resolvePptxMediaMime(path: string): string | null {
   return null;
 }
 
+function resolvePptxVideoMime(path: string): string | null {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.ogv') || lower.endsWith('.ogg')) return 'video/ogg';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.wmv')) return 'video/x-ms-wmv';
+  if (lower.endsWith('.avi')) return 'video/x-msvideo';
+  if (lower.endsWith('.mkv')) return 'video/x-matroska';
+  return null;
+}
+
+function normalizePptxTargetPath(target: string): string {
+  const cleaned = target.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (cleaned.startsWith('ppt/')) return cleaned;
+  if (cleaned.startsWith('../')) return `ppt/${cleaned.replace(/^(\.\.\/)+/, '')}`;
+  if (cleaned.startsWith('media/')) return `ppt/${cleaned}`;
+  return `ppt/slides/${cleaned}`;
+}
+
+function isExternalVideoUrl(url: string): boolean {
+  const safe = sanitizeExternalHttpUrl(url);
+  if (!safe) return false;
+  return /(?:youtube\.com\/(?:watch|embed|shorts)|youtu\.be\/|vimeo\.com\/|dailymotion\.com\/|dai\.ly\/|\.(?:mp4|m4v|webm|mov|ogv)(?:[?#]|$))/i.test(
+    safe
+  );
+}
+
+function base64ByteLength(base64: string): number {
+  const clean = base64.replace(/=+$/, '');
+  return Math.floor((clean.length * 3) / 4);
+}
+
+function formatVideoFileLabel(pathOrUrl: string, fallback: string): string {
+  try {
+    const withoutQuery = pathOrUrl.split('?')[0].split('#')[0];
+    const parts = withoutQuery.split('/').filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && last.length > 0 && last.length <= 90) {
+      return decodeURIComponent(last);
+    }
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
 async function readPptxMediaDataUrl(zip: JSZip, targetPath: string): Promise<string | null> {
-  const normalized = targetPath.replace(/^\/+/, '');
-  const entry = zip.files[normalized] || zip.files[`ppt/${normalized.replace(/^\.\.\//, '')}`];
+  const normalized = normalizePptxTargetPath(targetPath);
+  const entry = zip.files[normalized] || zip.files[targetPath.replace(/^\/+/, '')];
   if (!entry) return null;
   const mime = resolvePptxMediaMime(entry.name);
   if (!mime) return null;
@@ -643,11 +731,112 @@ async function readPptxMediaDataUrl(zip: JSZip, targetPath: string): Promise<str
   }
 }
 
+async function readPptxVideoFromZip(
+  zip: JSZip,
+  targetPath: string,
+  videoIdx: number,
+  posterDataUrl?: string
+): Promise<{ video: ExtractedVideo | null; warning?: string; matchedPath?: string }> {
+  const normalized = normalizePptxTargetPath(targetPath);
+  const entry = zip.files[normalized] || zip.files[targetPath.replace(/^\/+/, '')];
+  if (!entry) return { video: null };
+  const mime = resolvePptxVideoMime(entry.name);
+  if (!mime) return { video: null };
+
+  const fileName = formatVideoFileLabel(entry.name, `video-${videoIdx}.mp4`);
+  try {
+    const base64 = await entry.async('base64');
+    const sizeBytes = base64ByteLength(base64);
+    if (sizeBytes > MAX_INLINE_VIDEO_BYTES) {
+      const mb = (sizeBytes / (1024 * 1024)).toFixed(1);
+      return {
+        video: null,
+        matchedPath: entry.name,
+        warning: `La vidéo "${fileName}" (${mb} Mo) dépasse la limite de 35 Mo pour l'intégration HTML directe.`,
+      };
+    }
+
+    const dataUrl = `data:${mime};base64,${base64}`;
+    const safeSrc = sanitizeSafeVideoUrl(dataUrl);
+    if (!safeSrc) return { video: null, matchedPath: entry.name };
+
+    return {
+      matchedPath: entry.name,
+      video: {
+        id: `vid-${videoIdx}-${fileName}`,
+        title: cleanFileNameToTitle(fileName) || `Vidéo ${videoIdx}`,
+        fileName,
+        kind: 'embedded',
+        mimeType: mime,
+        src: safeSrc,
+        sizeBytes,
+        posterDataUrl: sanitizeSafeImageUrl(posterDataUrl),
+      },
+    };
+  } catch {
+    return {
+      video: null,
+      matchedPath: entry.name,
+      warning: `Impossible de lire la vidéo intégrée "${fileName}".`,
+    };
+  }
+}
+
+function extractVideoPosterRelMap(slideXml: string): Map<string, string> {
+  const videoRelToPosterRel = new Map<string, string>();
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(slideXml, 'application/xml');
+    const pics = Array.from(doc.getElementsByTagName('*')).filter(
+      (el) => el.localName === 'pic'
+    );
+    pics.forEach((pic) => {
+      const allChildren = Array.from(pic.getElementsByTagName('*'));
+      let videoRelId: string | null = null;
+      let posterRelId: string | null = null;
+
+      allChildren.forEach((node) => {
+        if (node.localName === 'videoFile' || node.localName === 'media') {
+          const linkId =
+            node.getAttribute('r:link') ||
+            node.getAttribute('r:embed') ||
+            node.getAttributeNS(
+              'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+              'link'
+            ) ||
+            node.getAttributeNS(
+              'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+              'embed'
+            );
+          if (linkId) videoRelId = linkId;
+        }
+        if (node.localName === 'blip') {
+          const embedId =
+            node.getAttribute('r:embed') ||
+            node.getAttributeNS(
+              'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+              'embed'
+            );
+          if (embedId && !posterRelId) posterRelId = embedId;
+        }
+      });
+
+      if (videoRelId && posterRelId) {
+        videoRelToPosterRel.set(videoRelId, posterRelId);
+      }
+    });
+  } catch {
+    // ignore
+  }
+  return videoRelToPosterRel;
+}
+
 async function extractPptxContent(file: File): Promise<{
   slides: ExtractedSlide[];
   detectedBrandColor: string;
   detectedSecondaryColor: string;
   detectedLogos: string[];
+  videoWarnings: string[];
 }> {
   const buffer = await file.arrayBuffer();
   const zip = await JSZip.loadAsync(buffer);
@@ -697,7 +886,7 @@ async function extractPptxContent(file: File): Promise<{
       for (const rel of rels) {
         const target = rel.getAttribute('Target') || '';
         if (target.includes('../media/')) {
-          const mediaPath = `ppt/${target.replace(/^\.\.\//, '')}`;
+          const mediaPath = normalizePptxTargetPath(target);
           const dataUrl = await readPptxMediaDataUrl(zip, mediaPath);
           if (dataUrl && !detectedLogos.includes(dataUrl) && detectedLogos.length < 3) {
             detectedLogos.push(dataUrl);
@@ -722,12 +911,16 @@ async function extractPptxContent(file: File): Promise<{
   }
 
   const slides: ExtractedSlide[] = [];
+  const matchedVideoPaths = new Set<string>();
+  const videoWarnings: string[] = [];
+  let globalVideoCounter = 0;
 
   for (let i = 0; i < slideFiles.length; i++) {
     const path = slideFiles[i];
     const slideNum = parseInt(path.match(/slide(\d+)\.xml/i)?.[1] || String(i + 1), 10);
     const xml = await zip.files[path].async('text');
     const paragraphs = extractXmlParagraphs(xml);
+    const videoPosterRelMap = extractVideoPosterRelMap(xml);
 
     let notesText = '';
     const notesPath = `ppt/notesSlides/notesSlide${slideNum}.xml`;
@@ -738,6 +931,11 @@ async function extractPptxContent(file: File): Promise<{
     }
 
     const slideImages: string[] = [];
+    const slideVideos: ExtractedVideo[] = [];
+    const seenVideoSrc = new Set<string>();
+    const posterRelIdsUsed = new Set<string>(videoPosterRelMap.values());
+    const relById = new Map<string, { target: string; type: string; targetMode: string }>();
+
     const slideRelPath = `ppt/slides/_rels/slide${slideNum}.xml.rels`;
     if (zip.files[slideRelPath]) {
       try {
@@ -745,10 +943,80 @@ async function extractPptxContent(file: File): Promise<{
         const parser = new DOMParser();
         const doc = parser.parseFromString(relXml, 'application/xml');
         const rels = Array.from(doc.getElementsByTagName('Relationship'));
+
         for (const rel of rels) {
+          const id = rel.getAttribute('Id') || '';
           const target = rel.getAttribute('Target') || '';
-          if (target.includes('../media/') && slideImages.length < 3) {
-            const mediaPath = `ppt/${target.replace(/^\.\.\//, '')}`;
+          const type = rel.getAttribute('Type') || '';
+          const targetMode = rel.getAttribute('TargetMode') || '';
+          if (id) {
+            relById.set(id, { target, type, targetMode });
+          }
+        }
+
+        for (const rel of rels) {
+          const id = rel.getAttribute('Id') || '';
+          const target = rel.getAttribute('Target') || '';
+          const type = (rel.getAttribute('Type') || '').toLowerCase();
+          const targetMode = (rel.getAttribute('TargetMode') || '').toLowerCase();
+
+          // 1. Vidéo intégrée dans ppt/media/
+          const isVideoRelType = type.endsWith('/video') || type.endsWith('/media');
+          const hasVideoExtension = resolvePptxVideoMime(target) !== null;
+
+          if (targetMode !== 'external' && (hasVideoExtension || (isVideoRelType && target.includes('media/')))) {
+            const posterRelId = videoPosterRelMap.get(id);
+            let posterDataUrl: string | undefined;
+            if (posterRelId && relById.has(posterRelId)) {
+              const posterTarget = relById.get(posterRelId)!.target;
+              posterDataUrl = (await readPptxMediaDataUrl(zip, posterTarget)) || undefined;
+            }
+            const nextIdx = globalVideoCounter + 1;
+            const res = await readPptxVideoFromZip(zip, target, nextIdx, posterDataUrl);
+            if (res.matchedPath) matchedVideoPaths.add(res.matchedPath);
+            if (res.warning && !videoWarnings.includes(res.warning)) {
+              videoWarnings.push(res.warning);
+            }
+            if (res.video && !seenVideoSrc.has(res.video.src)) {
+              globalVideoCounter++;
+              seenVideoSrc.add(res.video.src);
+              slideVideos.push(res.video);
+            }
+            continue;
+          }
+
+          // 2. Vidéo externe (YouTube, Vimeo, Dailymotion, MP4 distant...)
+          if (
+            targetMode === 'external' &&
+            (isVideoRelType || isExternalVideoUrl(target))
+          ) {
+            const safeExternal = sanitizeExternalHttpUrl(target);
+            if (safeExternal && !seenVideoSrc.has(safeExternal)) {
+              const posterRelId = videoPosterRelMap.get(id);
+              let posterDataUrl: string | undefined;
+              if (posterRelId && relById.has(posterRelId)) {
+                const posterTarget = relById.get(posterRelId)!.target;
+                posterDataUrl = (await readPptxMediaDataUrl(zip, posterTarget)) || undefined;
+              }
+              globalVideoCounter++;
+              seenVideoSrc.add(safeExternal);
+              const fileName = formatVideoFileLabel(safeExternal, `Vidéo externe ${globalVideoCounter}`);
+              slideVideos.push({
+                id: `vid-ext-${globalVideoCounter}`,
+                title: `Vidéo intégrée ${slideVideos.length + 1}`,
+                fileName,
+                kind: 'external',
+                mimeType: 'text/html',
+                src: safeExternal,
+                posterDataUrl,
+              });
+            }
+            continue;
+          }
+
+          // 3. Images standard de la diapositive (hors miniature de vidéo)
+          if (target.includes('../media/') && slideImages.length < 3 && !posterRelIdsUsed.has(id)) {
+            const mediaPath = normalizePptxTargetPath(target);
             const dataUrl = await readPptxMediaDataUrl(zip, mediaPath);
             if (dataUrl) {
               slideImages.push(dataUrl);
@@ -777,12 +1045,35 @@ async function extractPptxContent(file: File): Promise<{
           ? points
           : notesText
           ? [notesText]
+          : slideVideos.length > 0
+          ? ['Diapositive contenant une séquence vidéo pédagogique.']
           : ['Support de présentation.'],
       rawText: combinedText,
       wordCount: countWords(combinedText),
       notes: notesText || undefined,
       embeddedImages: slideImages.length > 0 ? slideImages : undefined,
+      videos: slideVideos.length > 0 ? slideVideos : undefined,
     });
+  }
+
+  // Balayage de secours : si des vidéos existent dans ppt/media/ mais n'étaient pas reliées via slideN.xml.rels
+  const unmatchedMediaVideos = Object.keys(zip.files)
+    .filter((name) => /^ppt\/media\//i.test(name) && resolvePptxVideoMime(name) !== null && !matchedVideoPaths.has(name))
+    .sort();
+
+  if (unmatchedMediaVideos.length > 0 && slides.length > 0) {
+    for (const mediaName of unmatchedMediaVideos) {
+      const nextIdx = globalVideoCounter + 1;
+      const res = await readPptxVideoFromZip(zip, mediaName, nextIdx);
+      if (res.warning && !videoWarnings.includes(res.warning)) {
+        videoWarnings.push(res.warning);
+      }
+      if (res.video) {
+        globalVideoCounter++;
+        const firstSlide = slides[0];
+        firstSlide.videos = [...(firstSlide.videos || []), res.video];
+      }
+    }
   }
 
   return {
@@ -790,6 +1081,7 @@ async function extractPptxContent(file: File): Promise<{
     detectedBrandColor,
     detectedSecondaryColor,
     detectedLogos,
+    videoWarnings,
   };
 }
 
@@ -798,6 +1090,7 @@ async function extractLegacyPptSlides(file: File): Promise<{
   detectedBrandColor: string;
   detectedSecondaryColor: string;
   detectedLogos: string[];
+  videoWarnings: string[];
 }> {
   try {
     return await extractPptxContent(file);
@@ -806,6 +1099,26 @@ async function extractLegacyPptSlides(file: File): Promise<{
     const bytes = new Uint8Array(buffer);
     const decoder = new TextDecoder('utf-8', { fatal: false });
     const rawUtf8 = decoder.decode(bytes);
+
+    // Détecte d'éventuelles URL vidéo (YouTube, Vimeo, MP4...) dans le flux binaire .ppt
+    const urlMatches = rawUtf8.match(/https?:\/\/[^\s"'<>\\^`|{}\[\]]+/gi) || [];
+    const externalVideos: ExtractedVideo[] = [];
+    const seenUrls = new Set<string>();
+    urlMatches.forEach((rawUrl) => {
+      const safe = sanitizeExternalHttpUrl(rawUrl);
+      if (safe && isExternalVideoUrl(safe) && !seenUrls.has(safe)) {
+        seenUrls.add(safe);
+        externalVideos.push({
+          id: `ppt-vid-${externalVideos.length + 1}`,
+          title: `Vidéo détectée ${externalVideos.length + 1}`,
+          fileName: formatVideoFileLabel(safe, `video-${externalVideos.length + 1}`),
+          kind: 'external',
+          mimeType: 'text/html',
+          src: safe,
+        });
+      }
+    });
+
     const cleaned = rawUtf8
       .replace(/[^\x20-\x7E\u00C0-\u017F\n]/g, ' ')
       .split(/\s{3,}|\n+/)
@@ -818,7 +1131,7 @@ async function extractLegacyPptSlides(file: File): Promise<{
       );
 
     const unique = Array.from(new Set(cleaned));
-    if (unique.length === 0) {
+    if (unique.length === 0 && externalVideos.length === 0) {
       throw new Error(
         'Ce fichier .ppt binaire est protégé ou ne contient pas de texte extractible. Enregistrez-le en .pptx ou .pdf depuis PowerPoint.'
       );
@@ -836,11 +1149,32 @@ async function extractLegacyPptSlides(file: File): Promise<{
         wordCount: countWords(rawText),
       });
     }
+    if (slides.length === 0 && externalVideos.length > 0) {
+      slides.push({
+        index: 1,
+        title: 'Support vidéo',
+        points: ['Séquence vidéo extraite de la présentation.'],
+        rawText: 'Support vidéo',
+        wordCount: 2,
+      });
+    }
+    if (externalVideos.length > 0 && slides.length > 0) {
+      slides[0].videos = externalVideos;
+    }
+
+    const videoWarnings: string[] = [];
+    if (externalVideos.length === 0) {
+      videoWarnings.push(
+        'Format .ppt ancien détecté : si votre présentation contient des fichiers vidéo embarqués, enregistrez-la en .pptx depuis PowerPoint pour les inclure automatiquement.'
+      );
+    }
+
     return {
       slides,
       detectedBrandColor: '#00afa9',
       detectedSecondaryColor: '#096475',
       detectedLogos: [],
+      videoWarnings,
     };
   }
 }
@@ -938,6 +1272,7 @@ export async function parsePresentationOrPdf(
     detectedBrandColor: string;
     detectedSecondaryColor: string;
     detectedLogos: string[];
+    videoWarnings?: string[];
   };
 
   if (lowerName.endsWith('.pdf')) {
@@ -953,8 +1288,15 @@ export async function parsePresentationOrPdf(
     throw new Error('Format non supporté. Importez un fichier .pdf, .pptx ou .ppt.');
   }
 
-  const { slides, detectedBrandColor, detectedSecondaryColor, detectedLogos } = result;
+  const {
+    slides,
+    detectedBrandColor,
+    detectedSecondaryColor,
+    detectedLogos,
+    videoWarnings = [],
+  } = result;
   const totalWords = slides.reduce((acc, s) => acc + (s.wordCount || 0), 0);
+  const totalVideos = slides.reduce((acc, s) => acc + (s.videos?.length || 0), 0);
 
   const fileFallbackTitle = cleanFileNameToTitle(file.name) || 'Formation Connecteo';
   const firstMeaningfulTitle =
@@ -977,14 +1319,16 @@ export async function parsePresentationOrPdf(
   const suggestedDescription =
     firstSummaryPoints.length > 0
       ? firstSummaryPoints.join(' — ').slice(0, 220)
-      : `Support interactif complet issu de ${file.name} (${slides.length} page(s), ${totalWords} mots).`;
+      : `Support interactif complet issu de ${file.name} (${slides.length} page(s), ${totalWords} mots${
+          totalVideos > 0 ? `, ${totalVideos} vidéo(s)` : ''
+        }).`;
 
   const suggestedSyllabus = slides
     .map((s) => s.title)
     .filter(Boolean)
     .slice(0, 10);
 
-  const suggestedDuree = estimateCourseDuration(slides.length);
+  const suggestedDuree = estimateCourseDuration(slides.length + totalVideos);
   const proposedQuiz = generateQuizProposals(slides, suggestedTitle);
 
   return {
@@ -996,6 +1340,8 @@ export async function parsePresentationOrPdf(
     suggestedDuree,
     suggestedSyllabus,
     totalWords,
+    totalVideos,
+    videoWarnings: videoWarnings.length > 0 ? videoWarnings : undefined,
     detectedBrandColor,
     detectedSecondaryColor,
     detectedLogos,
@@ -1073,6 +1419,22 @@ export function buildInteractiveCourseHtml(params: {
             .map((im) => sanitizeSafeImageUrl(im))
             .filter((im): im is string => Boolean(im))
         : [],
+      videos: (s.videos || [])
+        .map((v) => {
+          const safeSrc = sanitizeSafeVideoUrl(v.src);
+          if (!safeSrc) return null;
+          return {
+            id: v.id,
+            title: v.title,
+            fileName: v.fileName,
+            kind: v.kind,
+            mimeType: v.mimeType,
+            src: safeSrc,
+            sizeBytes: v.sizeBytes,
+            posterDataUrl: sanitizeSafeImageUrl(v.posterDataUrl),
+          };
+        })
+        .filter((v): v is NonNullable<typeof v> => v !== null),
     })),
     quiz: quiz.map((q) => ({
       type: q.type,
@@ -1368,6 +1730,77 @@ export function buildInteractiveCourseHtml(params: {
       background: #fff;
       object-fit: contain;
     }
+    .slide-videos-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .video-card {
+      border: 1px solid #d4e3e5;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #ffffff;
+      box-shadow: 0 4px 14px rgba(23, 43, 54, 0.05);
+    }
+    .video-card-head {
+      padding: 10px 14px;
+      background: #f5fbfb;
+      border-bottom: 1px solid #e5ecee;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .video-card-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .video-card-meta {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .video-player {
+      display: block;
+      width: 100%;
+      max-height: 480px;
+      background: #0d1c24;
+      outline: none;
+    }
+    .video-iframe-wrap {
+      position: relative;
+      width: 100%;
+      padding-top: 56.25%;
+      background: #0d1c24;
+    }
+    .video-iframe-wrap iframe {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+    .video-card-foot {
+      padding: 8px 14px;
+      background: #fbfdfd;
+      border-top: 1px solid #eef3f4;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .video-action-link {
+      color: var(--primary-dark);
+      font-weight: 700;
+      text-decoration: none;
+    }
+    .video-action-link:hover { text-decoration: underline; }
     .notes-box {
       margin-top: 14px;
       padding: 12px 15px;
@@ -1597,6 +2030,125 @@ export function buildInteractiveCourseHtml(params: {
         wrap.appendChild(sheet);
       }
 
+      // Vidéos extraites de la diapositive PowerPoint (intégrées ou liens externes)
+      if (Array.isArray(slide.videos) && slide.videos.length > 0) {
+        const videosWrap = document.createElement('div');
+        videosWrap.className = 'slide-videos-wrap';
+
+        slide.videos.forEach(function (vid, vIdx) {
+          const card = document.createElement('div');
+          card.className = 'video-card';
+
+          const head = document.createElement('div');
+          head.className = 'video-card-head';
+          const vTitle = document.createElement('span');
+          vTitle.className = 'video-card-title';
+          vTitle.textContent = vid.title || ('Vidéo ' + (vIdx + 1));
+          const vMeta = document.createElement('span');
+          vMeta.className = 'video-card-meta';
+          vMeta.textContent = vid.kind === 'embedded'
+            ? ('Vidéo intégrée' + (vid.sizeBytes ? ' · ' + formatBytes(vid.sizeBytes) : ''))
+            : 'Vidéo en ligne';
+          head.appendChild(vTitle);
+          head.appendChild(vMeta);
+          card.appendChild(head);
+
+          const embedUrl = vid.kind === 'external' ? toEmbedVideoUrl(vid.src) : null;
+          const isDirectExternalVideo = vid.kind === 'external' && /\.(mp4|m4v|webm|mov|ogv)(?:[?#]|$)/i.test(vid.src || '');
+
+          if (vid.kind === 'embedded' || isDirectExternalVideo) {
+            const videoEl = document.createElement('video');
+            videoEl.className = 'video-player';
+            videoEl.controls = true;
+            videoEl.playsInline = true;
+            videoEl.preload = 'metadata';
+            if (vid.posterDataUrl) {
+              videoEl.poster = vid.posterDataUrl;
+            }
+
+            const srcPrimary = document.createElement('source');
+            srcPrimary.src = vid.src;
+            srcPrimary.type = vid.mimeType || 'video/mp4';
+            videoEl.appendChild(srcPrimary);
+
+            // Fallback video/mp4 pour les fichiers .mov (H.264) sous Chrome/Edge
+            if (vid.mimeType === 'video/quicktime') {
+              const srcMp4 = document.createElement('source');
+              srcMp4.src = vid.src;
+              srcMp4.type = 'video/mp4';
+              videoEl.appendChild(srcMp4);
+            }
+
+            videoEl.addEventListener('play', function () {
+              pauseOtherVideos(videoEl);
+              visited.add(idx);
+              updateProgress();
+            });
+            videoEl.addEventListener('ended', function () {
+              visited.add(idx);
+              updateProgress();
+            });
+            card.appendChild(videoEl);
+
+            const foot = document.createElement('div');
+            foot.className = 'video-card-foot';
+            const fnSpan = document.createElement('span');
+            fnSpan.textContent = vid.fileName || 'Séquence vidéo';
+            foot.appendChild(fnSpan);
+
+            const dl = document.createElement('a');
+            dl.className = 'video-action-link';
+            dl.href = vid.src;
+            dl.download = vid.fileName || ('video-' + (vIdx + 1) + '.mp4');
+            dl.textContent = 'Télécharger la vidéo';
+            foot.appendChild(dl);
+            card.appendChild(foot);
+          } else if (embedUrl) {
+            const frameWrap = document.createElement('div');
+            frameWrap.className = 'video-iframe-wrap';
+            const ifr = document.createElement('iframe');
+            ifr.src = embedUrl;
+            ifr.title = vid.title || ('Vidéo ' + (vIdx + 1));
+            ifr.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media';
+            ifr.allowFullscreen = true;
+            frameWrap.appendChild(ifr);
+            card.appendChild(frameWrap);
+
+            const foot = document.createElement('div');
+            foot.className = 'video-card-foot';
+            const lbl = document.createElement('span');
+            lbl.textContent = 'Lecteur vidéo intégré';
+            foot.appendChild(lbl);
+            const extLink = document.createElement('a');
+            extLink.className = 'video-action-link';
+            extLink.href = vid.src;
+            extLink.target = '_blank';
+            extLink.rel = 'noopener noreferrer';
+            extLink.textContent = 'Ouvrir dans un nouvel onglet';
+            foot.appendChild(extLink);
+            card.appendChild(foot);
+          } else {
+            const foot = document.createElement('div');
+            foot.className = 'video-card-foot';
+            const lbl = document.createElement('span');
+            lbl.textContent = vid.src;
+            foot.appendChild(lbl);
+            const extLink = document.createElement('a');
+            extLink.className = 'video-action-link';
+            extLink.href = vid.src;
+            extLink.target = '_blank';
+            extLink.rel = 'noopener noreferrer';
+            extLink.textContent = 'Lire la vidéo externe →';
+            foot.appendChild(extLink);
+            card.appendChild(foot);
+          }
+
+          videosWrap.appendChild(card);
+        });
+
+        wrap.appendChild(videosWrap);
+      }
+
       // Images extraites des slides PowerPoint si présentes
       if (Array.isArray(slide.embeddedImages) && slide.embeddedImages.length > 0) {
         const mediaGrid = document.createElement('div');
@@ -1819,14 +2371,49 @@ export function buildInteractiveCourseHtml(params: {
       updateProgress();
     }
 
+    function formatBytes(bytes) {
+      if (!bytes || bytes <= 0) return '';
+      if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' Mo';
+      return Math.max(1, Math.round(bytes / 1024)) + ' Ko';
+    }
+
+    function toEmbedVideoUrl(url) {
+      if (!url) return null;
+      var yt = url.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([\w-]{6,})/i);
+      if (yt) return 'https://www.youtube.com/embed/' + yt[1];
+      var vm = url.match(/vimeo\.com\/(?:video\/)?(\d+)/i);
+      if (vm) return 'https://player.vimeo.com/video/' + vm[1];
+      var dm = url.match(/(?:dailymotion\.com\/video\/|dai\.ly\/)([a-zA-Z0-9]+)/i);
+      if (dm) return 'https://www.dailymotion.com/embed/video/' + dm[1];
+      return null;
+    }
+
+    function pauseAllVideos() {
+      var vids = document.querySelectorAll('video');
+      vids.forEach(function (v) {
+        try { v.pause(); } catch (e) {}
+      });
+    }
+
+    function pauseOtherVideos(currentEl) {
+      var vids = document.querySelectorAll('video');
+      vids.forEach(function (v) {
+        if (v !== currentEl) {
+          try { v.pause(); } catch (e) {}
+        }
+      });
+    }
+
     function goSlide(idx) {
       if (idx < 0 || idx >= COURSE_DATA.slides.length) return;
+      pauseAllVideos();
       currentIndex = idx;
       visited.add(idx);
       renderStage();
     }
 
     function toggleAccordion(idx) {
+      pauseAllVideos();
       if (openAccordions.has(idx)) {
         openAccordions.delete(idx);
       } else {
