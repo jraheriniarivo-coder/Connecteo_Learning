@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Award, CheckCircle2 } from 'lucide-react';
 import type { Course, UserSession } from '../types';
 import {
@@ -6,6 +6,7 @@ import {
   saveCourseProgressResilient,
 } from '../lib/supabase';
 import { downloadCourseCertificatePng } from '../lib/certificate';
+import { getLocalPlatformTime } from '../lib/platformTimeTracker';
 
 interface CoursePlayerViewProps {
   course: Course;
@@ -47,6 +48,11 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [completedScore, setCompletedScore] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const openedAtRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    openedAtRef.current = Date.now();
+  }, [course.id]);
 
   const isHtmlCourse = Boolean(course.html_content && (!course.modules || course.modules.length === 0));
 
@@ -73,10 +79,16 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
       return;
     }
 
+    const sessionElapsedSec = Math.max(1, Math.round((Date.now() - openedAtRef.current) / 1000));
+    const localCourseSec =
+      getLocalPlatformTime([profileData.id, user.username]).byCourseSeconds[String(course.id)] || 0;
+    const totalCourseSeconds = Math.max(localCourseSec, sessionElapsedSec);
+
     const { error } = await saveCourseProgressResilient(
       profileData.id,
       course.id,
-      score
+      score,
+      totalCourseSeconds
     );
 
     setSaving(false);

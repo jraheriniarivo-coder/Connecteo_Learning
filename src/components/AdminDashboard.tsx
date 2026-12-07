@@ -33,9 +33,15 @@ import {
 } from './LearnerProfileDrawer';
 import { ActivityChart } from './ActivityChart';
 import { GlobalSegmentAnalytics } from './GlobalSegmentAnalytics';
-import { downloadCsvFile, exportCourseGroupCsv } from '../lib/exportCsv';
+import {
+  downloadCsvFile,
+  exportCourseGroupCsv,
+  exportPlatformTimeCsv,
+  type PlatformTimeExportRow,
+} from '../lib/exportCsv';
 import {
   exportAchievementsExcel,
+  exportPlatformTimeExcel,
   type AchievementExportRow,
 } from '../lib/exportExcel';
 import {
@@ -49,6 +55,12 @@ import {
   getMonthKey,
   MONTHLY_GOAL_HOURS,
 } from '../lib/learningTimer';
+import {
+  formatDurationSeconds,
+  formatHoursDecimal,
+  formatMinutesDecimal,
+  getLearnerTimeStats,
+} from '../lib/platformTimeTracker';
 import {
   APP_STRINGS,
   getInitials,
@@ -157,11 +169,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [inspectedProfileId, setInspectedProfileId] = useState<string | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
 
-  // Results filter
+  // Results filter & sub-tab
+  const [resultsSubTab, setResultsSubTab] = useState<'courses' | 'platform_time'>('courses');
   const [filterResultCourseId, setFilterResultCourseId] = useState('');
   const [filterResultGroupName, setFilterResultGroupName] = useState('');
   const [filterResultStatus, setFilterResultStatus] = useState('');
   const [filterResultBu, setFilterResultBu] = useState('');
+  const [filterResultCategory, setFilterResultCategory] = useState('');
+  const [filterResultSearch, setFilterResultSearch] = useState('');
 
   // Extractions Excel filters
   const [extractMonth, setExtractMonth] = useState(() => getMonthKey());
@@ -494,10 +509,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   interface ResultRow {
     key: string;
     userId: string;
+    profileId: string;
     learnerName: string;
     matricule: string;
     bu: string;
     fonction: string;
+    userType: 'interne' | 'externe';
+    companyName: string;
     courseId: number;
     courseTitle: string;
     theme: string;
@@ -505,6 +523,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     status: 'completed' | 'inprogress' | 'not_started';
     score: number | null;
     completedAt: string | null;
+    platformSeconds: number;
+    courseSeconds: number;
   }
 
   // Résultats consolidés : si un groupe ou "non commencé" est filtré, inclut tous les participants affectés
@@ -533,14 +553,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ? 'completed'
               : 'inprogress'
             : 'not_started';
+          const ext = computeExternalAccessSummary(prof);
+          const timeStats = prof
+            ? getLearnerTimeStats(prof, progressList)
+            : {
+                totalSeconds: 0,
+                courseSeconds: Number(prog?.time_spent_seconds) || 0,
+                byCourseSeconds: {} as Record<number, number>,
+              };
+          const courseSec = Math.max(
+            Number(prog?.time_spent_seconds) || 0,
+            timeStats.byCourseSeconds[g.coursId] || 0
+          );
 
           rows.push({
             key: `${g.id}-${g.nom}-${part.user_id}-${idx}`,
             userId: part.user_id,
+            profileId: prof?.id || part.user_id,
             learnerName: prof?.full_name || part.nom || prof?.username || part.user_id,
             matricule: prof?.matricule || part.matricule || '',
             bu: prof?.bu || part.bu || '',
             fonction: prof?.fonction || part.fonction || '',
+            userType: ext.userType,
+            companyName: ext.companyName,
             courseId: g.coursId,
             courseTitle: course?.title || `Cours #${g.coursId}`,
             theme: course?.theme || '',
@@ -548,6 +583,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             status,
             score: prog?.score ?? null,
             completedAt: prog?.completed_at ?? null,
+            platformSeconds: timeStats.totalSeconds,
+            courseSeconds: courseSec,
           });
         });
       });
@@ -567,14 +604,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )
           )
           .map((g) => g.nom);
+        const ext = computeExternalAccessSummary(prof);
+        const timeStats = prof
+          ? getLearnerTimeStats(prof, progressList)
+          : {
+              totalSeconds: Number(r.time_spent_seconds) || 0,
+              courseSeconds: Number(r.time_spent_seconds) || 0,
+              byCourseSeconds: {} as Record<number, number>,
+            };
+        const courseSec = Math.max(
+          Number(r.time_spent_seconds) || 0,
+          timeStats.byCourseSeconds[r.course_id] || 0
+        );
 
         rows.push({
           key: `${r.user_id}-${r.course_id}-${idx}`,
           userId: r.user_id,
+          profileId: prof?.id || r.user_id,
           learnerName: prof?.full_name || prof?.username || r.user_id,
           matricule: prof?.matricule || '',
           bu: prof?.bu || '',
           fonction: prof?.fonction || '',
+          userType: ext.userType,
+          companyName: ext.companyName,
           courseId: r.course_id,
           courseTitle: course?.title || `Cours #${r.course_id}`,
           theme: course?.theme || '',
@@ -582,16 +634,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           status: r.completed ? 'completed' : 'inprogress',
           score: r.score ?? null,
           completedAt: r.completed_at ?? null,
+          platformSeconds: timeStats.totalSeconds,
+          courseSeconds: courseSec,
         });
       });
     }
 
+    const q = filterResultSearch.trim().toLowerCase();
     return rows.filter((row) => {
       if (filterResultCourseId && String(row.courseId) !== String(filterResultCourseId)) {
         return false;
       }
       if (filterResultStatus && row.status !== filterResultStatus) return false;
       if (filterResultBu && row.bu !== filterResultBu) return false;
+      if (filterResultCategory && row.userType !== filterResultCategory) return false;
+      if (
+        q &&
+        !row.learnerName.toLowerCase().includes(q) &&
+        !row.matricule.toLowerCase().includes(q) &&
+        !row.courseTitle.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
       return true;
     });
   }, [
@@ -603,6 +667,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     filterResultGroupName,
     filterResultStatus,
     filterResultBu,
+    filterResultCategory,
+    filterResultSearch,
   ]);
 
   const matchedCourseGroupForExport = useMemo(() => {
@@ -624,6 +690,83 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const sum = scored.reduce((acc, r) => acc + Number(r.score || 0), 0);
     return Math.round(sum / scored.length);
   }, [filteredResults]);
+
+  const learnerOccupationRows = useMemo(() => {
+    const q = filterResultSearch.trim().toLowerCase();
+    return profiles
+      .filter((p) => (p.role || 'apprenant').toLowerCase() !== 'admin')
+      .map((p) => {
+        const ext = computeExternalAccessSummary(p);
+        const ts = getLearnerTimeStats(p, progressList);
+        const pProg = progressList.filter(
+          (r) => r.user_id === p.id || (p.username && r.user_id === p.username)
+        );
+        const completedList = pProg.filter((r) => r.completed);
+        const scoredList = completedList.filter((r) => typeof r.score === 'number');
+        const avgScore =
+          scoredList.length > 0
+            ? Math.round(
+                scoredList.reduce((acc, r) => acc + Number(r.score || 0), 0) /
+                  scoredList.length
+              )
+            : null;
+        return {
+          profileId: p.id,
+          learnerName: p.full_name || p.username,
+          username: p.username || '',
+          matricule: p.matricule || '',
+          bu: p.bu || '',
+          fonction: p.fonction || '',
+          userType: ext.userType,
+          companyName: ext.companyName,
+          totalSeconds: ts.totalSeconds,
+          courseSeconds: ts.courseSeconds,
+          monthSeconds: ts.monthSeconds,
+          todaySeconds: ts.todaySeconds,
+          sessionsCount: ts.sessionsCount,
+          lastActiveAt: ts.lastActiveAt,
+          completedCourses: completedList.length,
+          avgScore,
+        };
+      })
+      .filter((row) => {
+        if (filterResultBu && row.bu !== filterResultBu) return false;
+        if (filterResultCategory && row.userType !== filterResultCategory) return false;
+        if (
+          q &&
+          !row.learnerName.toLowerCase().includes(q) &&
+          !row.username.toLowerCase().includes(q) &&
+          !row.matricule.toLowerCase().includes(q) &&
+          !row.companyName.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (b.totalSeconds !== a.totalSeconds) return b.totalSeconds - a.totalSeconds;
+        return a.learnerName.localeCompare(b.learnerName);
+      });
+  }, [profiles, progressList, filterResultBu, filterResultCategory, filterResultSearch]);
+
+  const totalOccupationSeconds = useMemo(
+    () => learnerOccupationRows.reduce((sum, r) => sum + r.totalSeconds, 0),
+    [learnerOccupationRows]
+  );
+
+  const avgOccupationSeconds = useMemo(
+    () =>
+      learnerOccupationRows.length > 0
+        ? Math.round(totalOccupationSeconds / learnerOccupationRows.length)
+        : 0,
+    [totalOccupationSeconds, learnerOccupationRows.length]
+  );
+
+  const maxOccupationSeconds = useMemo(
+    () =>
+      learnerOccupationRows.reduce((m, r) => (r.totalSeconds > m ? r.totalSeconds : m), 1),
+    [learnerOccupationRows]
+  );
 
   // Données consolidées pour l'extraction Excel des réalisations
   const availableExtractGroups = useMemo(() => {
@@ -656,6 +799,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (seenKeys.has(dedupKey)) return;
         seenKeys.add(dedupKey);
         const ext = computeExternalAccessSummary(prof);
+        const timeStats = prof
+          ? getLearnerTimeStats(prof, progressList)
+          : { totalSeconds: 0, courseSeconds: 0, byCourseSeconds: {} as Record<number, number> };
+        const courseSec = Math.max(
+          Number(prog?.time_spent_seconds) || 0,
+          timeStats.byCourseSeconds[g.coursId] || 0
+        );
 
         rows.push({
           learnerId: uid,
@@ -687,6 +837,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           status: prog ? (prog.completed ? 'completed' : 'inprogress') : 'not_started',
           score: prog?.score ?? null,
           completedAt: prog?.completed_at ?? null,
+          platformTimeFormatted: formatDurationSeconds(timeStats.totalSeconds),
+          platformTimeMinutes: formatMinutesDecimal(timeStats.totalSeconds),
+          courseTimeFormatted: courseSec > 0 ? formatDurationSeconds(courseSec) : '—',
         });
       });
     });
@@ -701,6 +854,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (alreadyInGroups) return;
       const course = courses.find((c) => c.id === r.course_id);
       const ext = computeExternalAccessSummary(prof);
+      const timeStats = prof
+        ? getLearnerTimeStats(prof, progressList)
+        : {
+            totalSeconds: Number(r.time_spent_seconds) || 0,
+            courseSeconds: Number(r.time_spent_seconds) || 0,
+            byCourseSeconds: {} as Record<number, number>,
+          };
+      const courseSec = Math.max(
+        Number(r.time_spent_seconds) || 0,
+        timeStats.byCourseSeconds[r.course_id] || 0
+      );
       rows.push({
         learnerId: uid,
         learnerName: prof?.full_name || prof?.username || r.user_id,
@@ -731,6 +895,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         status: r.completed ? 'completed' : 'inprogress',
         score: r.score ?? null,
         completedAt: r.completed_at ?? null,
+        platformTimeFormatted: formatDurationSeconds(timeStats.totalSeconds),
+        platformTimeMinutes: formatMinutesDecimal(timeStats.totalSeconds),
+        courseTimeFormatted: courseSec > 0 ? formatDurationSeconds(courseSec) : '—',
       });
     });
 
@@ -857,7 +1024,62 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const buildPlatformTimeExportRows = (): PlatformTimeExportRow[] =>
+    learnerOccupationRows.map((row) => ({
+      learnerName: row.learnerName,
+      username: row.username,
+      matricule: row.matricule,
+      userType: row.userType,
+      companyName: row.companyName,
+      bu: row.bu,
+      fonction: row.fonction,
+      totalTimeFormatted: formatDurationSeconds(row.totalSeconds),
+      totalMinutes: formatMinutesDecimal(row.totalSeconds),
+      totalHours: formatHoursDecimal(row.totalSeconds),
+      courseTimeFormatted: formatDurationSeconds(row.courseSeconds),
+      monthTimeFormatted: formatDurationSeconds(row.monthSeconds),
+      sessionsCount: row.sessionsCount,
+      lastActiveAt: row.lastActiveAt,
+      completedCourses: row.completedCourses,
+      avgScore: row.avgScore,
+    }));
+
+  const handleExportPlatformTimeCsv = () => {
+    const filterSummary = [
+      filterResultBu ? `BU ${filterResultBu}` : '',
+      filterResultCategory ? `Type ${filterResultCategory}` : '',
+      filterResultSearch ? `Recherche "${filterResultSearch}"` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    exportPlatformTimeCsv({
+      filterSummary,
+      rows: buildPlatformTimeExportRows(),
+    });
+  };
+
+  const handleExportPlatformTimeExcel = () => {
+    const filterSummary = [
+      filterResultBu ? `BU ${filterResultBu}` : '',
+      filterResultCategory ? `Type ${filterResultCategory}` : '',
+      filterResultSearch ? `Recherche "${filterResultSearch}"` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    exportPlatformTimeExcel({
+      filterSummary,
+      rows: buildPlatformTimeExportRows(),
+    });
+  };
+
   const handleExportResultsCsv = () => {
+    if (resultsSubTab === 'platform_time') {
+      handleExportPlatformTimeCsv();
+      return;
+    }
+
     if (matchedCourseGroupForExport) {
       exportCourseGroupCsv({
         course: matchedCourseGroupForExport.course,
@@ -883,6 +1105,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         'Groupe / Session',
         'Statut',
         'Score',
+        'Temps sur le cours',
+        'Temps total plateforme',
         'Date de complétion',
       ],
     ];
@@ -902,6 +1126,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ? 'En cours'
           : 'Non commencé',
         r.score != null ? `${r.score}%` : '—',
+        r.courseSeconds > 0 ? formatDurationSeconds(r.courseSeconds) : '—',
+        formatDurationSeconds(r.platformSeconds),
         r.completedAt ? new Date(r.completedAt).toLocaleString('fr-FR') : '—',
       ]);
     });
@@ -922,6 +1148,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleExportResultsExcel = () => {
+    if (resultsSubTab === 'platform_time') {
+      handleExportPlatformTimeExcel();
+      return;
+    }
+
     const mapped: AchievementExportRow[] = filteredResults.map((r) => {
       const course = courses.find((c) => c.id === r.courseId);
       const prof = profiles.find((p) => p.id === r.userId || p.username === r.userId);
@@ -956,6 +1187,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         status: r.status,
         score: r.score,
         completedAt: r.completedAt,
+        platformTimeFormatted: formatDurationSeconds(r.platformSeconds),
+        platformTimeMinutes: formatMinutesDecimal(r.platformSeconds),
+        courseTimeFormatted: r.courseSeconds > 0 ? formatDurationSeconds(r.courseSeconds) : '—',
       };
     });
     handleExportExcelAchievements(
@@ -2249,20 +2483,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {t.workspace}
               </p>
               <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
-                Résultats des formations
+                Résultats &amp; Temps d&apos;occupation
               </h1>
               <p className="text-xs text-[#71818a] mt-0.5">
-                Suivez les complétions par cours ou par groupe assigné et exportez vos rapports CSV.
+                Suivez les complétions, les scores et le temps passé sur la plateforme par chaque apprenant, avec export Excel et CSV.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
+              {resultsSubTab === 'courses' && (
+                <button
+                  type="button"
+                  onClick={handleExportPlatformTimeCsv}
+                  className="h-9 px-3.5 rounded-lg border border-[#dce6e8] bg-white hover:bg-[#f6f9fa] text-[#172b36] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                >
+                  <Timer className="w-3.5 h-3.5 text-[#087c78]" />
+                  <span>Exporter temps passé (CSV)</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={handleExportResultsExcel}
                 className="h-9 px-3.5 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
               >
                 <FileSpreadsheet className="w-4 h-4" />
-                <span>Exporter en Excel (.xlsx)</span>
+                <span>
+                  {resultsSubTab === 'platform_time'
+                    ? 'Exporter temps passé (Excel)'
+                    : 'Exporter en Excel (.xlsx)'}
+                </span>
               </button>
               <button
                 type="button"
@@ -2271,7 +2519,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 <Download className="w-4 h-4" />
                 <span>
-                  {matchedCourseGroupForExport
+                  {resultsSubTab === 'platform_time'
+                    ? 'Exporter temps passé (CSV)'
+                    : matchedCourseGroupForExport
                     ? `Exporter le groupe (${matchedCourseGroupForExport.group.nom})`
                     : 'Exporter en CSV'}
                 </span>
@@ -2279,46 +2529,98 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
 
+          {/* Sous-onglets Résultats : Par formation | Temps passé sur la plateforme */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#eef3f4]">
+              <button
+                type="button"
+                onClick={() => setResultsSubTab('courses')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  resultsSubTab === 'courses'
+                    ? 'bg-white text-[#087c78] shadow-xs'
+                    : 'text-[#5d6c71] hover:text-[#172b36]'
+                }`}
+              >
+                Résultats par formation ({filteredResults.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setResultsSubTab('platform_time')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
+                  resultsSubTab === 'platform_time'
+                    ? 'bg-white text-[#087c78] shadow-xs'
+                    : 'text-[#5d6c71] hover:text-[#172b36]'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Temps passé sur la plateforme ({learnerOccupationRows.length})</span>
+              </button>
+            </div>
+
+            <div className="text-[11px] text-[#64767e] tabular-nums">
+              Cumul plateforme filtré :{' '}
+              <strong className="text-[#087c78]">
+                {formatDurationSeconds(totalOccupationSeconds)}
+              </strong>{' '}
+              · Moy. {formatDurationSeconds(avgOccupationSeconds)} / apprenant
+            </div>
+          </div>
+
           <div className="connecteo-panel p-4 flex flex-wrap items-center gap-3">
-            <select
-              value={filterResultCourseId}
-              onChange={(e) => {
-                setFilterResultCourseId(e.target.value);
-                setFilterResultGroupName('');
-              }}
-              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white min-w-[210px]"
-            >
-              <option value="">Tous les cours</option>
-              {courses.map((c) => (
-                <option key={c.id} value={String(c.id)}>
-                  {c.title}
-                </option>
-              ))}
-            </select>
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="w-4 h-4 text-[#879296] absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={filterResultSearch}
+                onChange={(e) => setFilterResultSearch(e.target.value)}
+                placeholder="Rechercher apprenant, matricule, société..."
+                className="w-full h-9 pl-9 pr-3 rounded-lg border border-[#e5ecee] bg-[#f6f9fa] text-xs text-[#172b36] focus:outline-none focus:bg-white focus:border-[#00afa9]"
+              />
+            </div>
 
-            <select
-              value={filterResultGroupName}
-              onChange={(e) => setFilterResultGroupName(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white min-w-[190px]"
-            >
-              <option value="">Tous les groupes assignés</option>
-              {availableResultGroups.map((gName) => (
-                <option key={gName} value={gName}>
-                  {gName}
-                </option>
-              ))}
-            </select>
+            {resultsSubTab === 'courses' && (
+              <>
+                <select
+                  value={filterResultCourseId}
+                  onChange={(e) => {
+                    setFilterResultCourseId(e.target.value);
+                    setFilterResultGroupName('');
+                  }}
+                  className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white min-w-[200px]"
+                >
+                  <option value="">Tous les cours</option>
+                  {courses.map((c) => (
+                    <option key={c.id} value={String(c.id)}>
+                      {c.title}
+                    </option>
+                  ))}
+                </select>
 
-            <select
-              value={filterResultStatus}
-              onChange={(e) => setFilterResultStatus(e.target.value)}
-              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
-            >
-              <option value="">Tous les statuts</option>
-              <option value="completed">Terminé</option>
-              <option value="inprogress">En cours</option>
-              <option value="not_started">Non commencé</option>
-            </select>
+                <select
+                  value={filterResultGroupName}
+                  onChange={(e) => setFilterResultGroupName(e.target.value)}
+                  className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white min-w-[180px]"
+                >
+                  <option value="">Tous les groupes assignés</option>
+                  {availableResultGroups.map((gName) => (
+                    <option key={gName} value={gName}>
+                      {gName}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={filterResultStatus}
+                  onChange={(e) => setFilterResultStatus(e.target.value)}
+                  className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
+                >
+                  <option value="">Tous les statuts</option>
+                  <option value="completed">Terminé</option>
+                  <option value="inprogress">En cours</option>
+                  <option value="not_started">Non commencé</option>
+                </select>
+              </>
+            )}
 
             <select
               value={filterResultBu}
@@ -2333,10 +2635,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ))}
             </select>
 
+            <select
+              value={filterResultCategory}
+              onChange={(e) => setFilterResultCategory(e.target.value)}
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
+            >
+              <option value="">Interne &amp; Externe</option>
+              <option value="interne">Interne</option>
+              <option value="externe">Externe</option>
+            </select>
+
             {(filterResultCourseId ||
               filterResultGroupName ||
               filterResultStatus ||
-              filterResultBu) && (
+              filterResultBu ||
+              filterResultCategory ||
+              filterResultSearch) && (
               <button
                 type="button"
                 onClick={() => {
@@ -2344,6 +2658,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setFilterResultGroupName('');
                   setFilterResultStatus('');
                   setFilterResultBu('');
+                  setFilterResultCategory('');
+                  setFilterResultSearch('');
                 }}
                 className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] text-xs font-bold text-[#087c78] cursor-pointer whitespace-nowrap"
               >
@@ -2352,13 +2668,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             <div className="connecteo-panel p-4">
               <p className="text-xs font-semibold text-[#71818a]">
-                {filterResultGroupName ? 'Effectif du groupe' : 'Total lignes'}
+                {resultsSubTab === 'platform_time'
+                  ? 'Apprenants suivis'
+                  : filterResultGroupName
+                  ? 'Effectif du groupe'
+                  : 'Total lignes'}
               </p>
               <p className="font-display text-2xl font-extrabold text-[#172b36] mt-1 tabular-nums">
-                {filteredResults.length}
+                {resultsSubTab === 'platform_time'
+                  ? learnerOccupationRows.length
+                  : filteredResults.length}
               </p>
             </div>
             <div className="connecteo-panel p-4">
@@ -2376,90 +2698,261 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="connecteo-panel p-4">
               <p className="text-xs font-semibold text-[#71818a]">Apprenants uniques</p>
               <p className="font-display text-2xl font-extrabold text-[#172b36] mt-1 tabular-nums">
-                {new Set(filteredResults.map((r) => r.userId)).size}
+                {resultsSubTab === 'platform_time'
+                  ? learnerOccupationRows.filter((r) => r.totalSeconds > 0).length
+                  : new Set(filteredResults.map((r) => r.userId)).size}
+              </p>
+              <p className="text-[11px] text-[#71818a] mt-0.5">
+                {resultsSubTab === 'platform_time' ? 'Avec activité enregistrée' : 'Dans la sélection'}
+              </p>
+            </div>
+            <div className="connecteo-panel p-4 border-[#cce7e5] bg-[#f7fcfb]">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[#087c78]">Temps total plateforme</p>
+                <Clock className="w-4 h-4 text-[#00afa9] shrink-0" />
+              </div>
+              <p className="font-display text-2xl font-extrabold text-[#087c78] mt-1 tabular-nums">
+                {formatDurationSeconds(totalOccupationSeconds)}
+              </p>
+              <p className="text-[11px] text-[#64767e] mt-0.5 tabular-nums">
+                Moy. {formatDurationSeconds(avgOccupationSeconds)} / apprenant
               </p>
             </div>
           </div>
 
-          <div className="connecteo-panel overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
-                    <th className="py-3 px-4 font-bold">Apprenant</th>
-                    <th className="py-3 px-4 font-bold">Cours</th>
-                    <th className="py-3 px-4 font-bold">Groupe assigné</th>
-                    <th className="py-3 px-4 font-bold">Statut</th>
-                    <th className="py-3 px-4 font-bold text-right">Score</th>
-                    <th className="py-3 px-4 font-bold">Date de complétion</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredResults.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-10 text-center text-[#71818a]">
-                        Aucun résultat enregistré pour ces filtres.
-                      </td>
+          {resultsSubTab === 'courses' ? (
+            <div className="connecteo-panel overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
+                      <th className="py-3 px-4 font-bold">Apprenant</th>
+                      <th className="py-3 px-4 font-bold">Cours</th>
+                      <th className="py-3 px-4 font-bold">Groupe assigné</th>
+                      <th className="py-3 px-4 font-bold">Statut</th>
+                      <th className="py-3 px-4 font-bold text-right">Temps passé</th>
+                      <th className="py-3 px-4 font-bold text-right">Score</th>
+                      <th className="py-3 px-4 font-bold">Date de complétion</th>
                     </tr>
-                  ) : (
-                    filteredResults.map((r) => (
-                      <tr
-                        key={r.key}
-                        className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
-                      >
-                        <td className="py-3 px-4">
-                          <div className="flex items-center gap-2.5">
-                            <span className="w-7 h-7 rounded-full bg-[#e9f2f3] text-[#536d77] text-[10px] font-bold flex items-center justify-center shrink-0">
-                              {getInitials(r.learnerName)}
-                            </span>
-                            <div>
-                              <div className="font-semibold text-[#172b36]">
-                                {r.learnerName}
-                              </div>
-                              {(r.bu || r.matricule) && (
-                                <div className="text-[11px] text-[#71818a]">
-                                  {[r.bu, r.matricule].filter(Boolean).join(' · ')}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-[#5d6c71]">{r.courseTitle}</td>
-                        <td className="py-3 px-4 text-[#5d6c71]">
-                          {r.groupName || '—'}
-                        </td>
-                        <td className="py-3 px-4">
-                          <span
-                            className={`inline-block px-2 py-1 rounded-[5px] text-[10px] font-bold ${
-                              r.status === 'completed'
-                                ? 'bg-[#e7f7ef] text-[#26845c]'
-                                : r.status === 'inprogress'
-                                ? 'bg-[#eaf1ff] text-[#5576bd]'
-                                : 'bg-[#fff0e8] text-[#bc7545]'
-                            }`}
-                          >
-                            {r.status === 'completed'
-                              ? 'Terminé'
-                              : r.status === 'inprogress'
-                              ? 'En cours'
-                              : 'Non commencé'}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#172b36]">
-                          {r.score != null ? `${r.score}%` : '—'}
-                        </td>
-                        <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
-                          {r.completedAt
-                            ? new Date(r.completedAt).toLocaleString('fr-FR')
-                            : '—'}
+                  </thead>
+                  <tbody>
+                    {filteredResults.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-10 text-center text-[#71818a]">
+                          Aucun résultat enregistré pour ces filtres.
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      filteredResults.map((r) => (
+                        <tr
+                          key={r.key}
+                          className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
+                        >
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-2.5">
+                              <span className="w-7 h-7 rounded-full bg-[#e9f2f3] text-[#536d77] text-[10px] font-bold flex items-center justify-center shrink-0">
+                                {getInitials(r.learnerName)}
+                              </span>
+                              <div>
+                                <div className="font-semibold text-[#172b36]">
+                                  {r.learnerName}
+                                </div>
+                                {(r.bu || r.matricule) && (
+                                  <div className="text-[11px] text-[#71818a]">
+                                    {[r.bu, r.matricule].filter(Boolean).join(' · ')}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-[#5d6c71]">{r.courseTitle}</td>
+                          <td className="py-3 px-4 text-[#5d6c71]">
+                            {r.groupName || '—'}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`inline-block px-2 py-1 rounded-[5px] text-[10px] font-bold ${
+                                r.status === 'completed'
+                                  ? 'bg-[#e7f7ef] text-[#26845c]'
+                                  : r.status === 'inprogress'
+                                  ? 'bg-[#eaf1ff] text-[#5576bd]'
+                                  : 'bg-[#fff0e8] text-[#bc7545]'
+                              }`}
+                            >
+                              {r.status === 'completed'
+                                ? 'Terminé'
+                                : r.status === 'inprogress'
+                                ? 'En cours'
+                                : 'Non commencé'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular">
+                            <div className="font-bold text-[#087c78]">
+                              {r.courseSeconds > 0
+                                ? formatDurationSeconds(r.courseSeconds)
+                                : formatDurationSeconds(r.platformSeconds)}
+                            </div>
+                            {r.courseSeconds > 0 && r.platformSeconds > r.courseSeconds && (
+                              <div className="text-[10px] text-[#71818a]">
+                                Plat. {formatDurationSeconds(r.platformSeconds)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#172b36]">
+                            {r.score != null ? `${r.score}%` : '—'}
+                          </td>
+                          <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
+                            {r.completedAt
+                              ? new Date(r.completedAt).toLocaleString('fr-FR')
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="connecteo-panel overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-[#e5ecee] bg-[#fbfdfd] flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-[#172b36]">
+                    Compteur d&apos;occupation des apprenants sur la plateforme
+                  </h2>
+                  <p className="text-[11px] text-[#71818a]">
+                    Temps cumulé de présence active (navigation + suivi des cours) classé du plus actif au moins actif.
+                  </p>
+                </div>
+                <span className="text-[11px] font-semibold text-[#087c78] tabular-nums">
+                  {learnerOccupationRows.length} apprenant(s)
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
+                      <th className="py-3 px-4 font-bold">Apprenant</th>
+                      <th className="py-3 px-4 font-bold">Type / Société</th>
+                      <th className="py-3 px-4 font-bold">BU / Fonction</th>
+                      <th className="py-3 px-4 font-bold min-w-[200px]">
+                        Temps total plateforme
+                      </th>
+                      <th className="py-3 px-4 font-bold text-right">Temps en cours</th>
+                      <th className="py-3 px-4 font-bold text-right">Ce mois</th>
+                      <th className="py-3 px-4 font-bold text-right">Sessions</th>
+                      <th className="py-3 px-4 font-bold">Dernière activité</th>
+                      <th className="py-3 px-4 font-bold text-right">Cours / Score</th>
+                      <th className="py-3 px-4 font-bold text-right">Fiche</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {learnerOccupationRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="py-10 text-center text-[#71818a]">
+                          Aucun apprenant ne correspond à ces filtres.
+                        </td>
+                      </tr>
+                    ) : (
+                      learnerOccupationRows.map((row) => {
+                        const pctBar = Math.min(
+                          100,
+                          Math.round((row.totalSeconds / maxOccupationSeconds) * 100)
+                        );
+                        return (
+                          <tr
+                            key={row.profileId}
+                            className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
+                          >
+                            <td className="py-3 px-4">
+                              <div className="flex items-center gap-2.5">
+                                <span className="w-7 h-7 rounded-full bg-[#e9f2f3] text-[#536d77] text-[10px] font-bold flex items-center justify-center shrink-0">
+                                  {getInitials(row.learnerName)}
+                                </span>
+                                <div>
+                                  <div className="font-bold text-[#172b36]">
+                                    {row.learnerName}
+                                  </div>
+                                  <div className="text-[10px] font-mono-tabular text-[#71818a]">
+                                    {[row.username ? `@${row.username}` : '', row.matricule]
+                                      .filter(Boolean)
+                                      .join(' · ') || '—'}
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3 px-4">
+                              {row.userType === 'externe' ? (
+                                <div>
+                                  <div className="font-bold text-[#096475]">Externe</div>
+                                  <div className="text-[10px] text-[#71818a]">
+                                    {row.companyName || 'Non renseignée'}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="font-semibold text-[#5d6c71]">Interne</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-[#5d6c71]">
+                              {[row.bu, row.fonction].filter(Boolean).join(' · ') || '—'}
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between font-mono-tabular">
+                                  <span className="font-extrabold text-[#087c78]">
+                                    {formatDurationSeconds(row.totalSeconds)}
+                                  </span>
+                                  <span className="text-[10px] text-[#71818a]">
+                                    {formatMinutesDecimal(row.totalSeconds)} min
+                                  </span>
+                                </div>
+                                <div className="h-1.5 rounded-full bg-[#edf2f3] overflow-hidden">
+                                  <div
+                                    className="h-full rounded-full bg-[#00afa9]"
+                                    style={{ width: `${row.totalSeconds > 0 ? Math.max(4, pctBar) : 0}%` }}
+                                  />
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#172b36]">
+                              {formatDurationSeconds(row.courseSeconds)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono-tabular text-[#5d6c71]">
+                              {formatDurationSeconds(row.monthSeconds)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono-tabular text-[#5d6c71]">
+                              {row.sessionsCount}
+                            </td>
+                            <td className="py-3 px-4 font-mono-tabular text-[#5d6c71] whitespace-nowrap">
+                              {row.lastActiveAt
+                                ? new Date(row.lastActiveAt).toLocaleString('fr-FR')
+                                : '—'}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono-tabular text-[#172b36]">
+                              <span className="font-bold">{row.completedCourses}</span>
+                              <span className="text-[#71818a]">
+                                {row.avgScore !== null ? ` · ${row.avgScore}%` : ''}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              <button
+                                type="button"
+                                onClick={() => setInspectedProfileId(row.profileId)}
+                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Fiche</span>
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

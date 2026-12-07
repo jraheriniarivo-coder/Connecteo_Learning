@@ -12,6 +12,13 @@ import {
   getMonthKey,
   MONTHLY_GOAL_HOURS,
 } from './learningTimer';
+import {
+  formatDurationSeconds,
+  formatHoursDecimal,
+  formatMinutesDecimal,
+  getLearnerTimeStats,
+} from './platformTimeTracker';
+import type { PlatformTimeExportRow } from './exportCsv';
 
 export interface AchievementExportRow {
   learnerId: string;
@@ -33,6 +40,9 @@ export interface AchievementExportRow {
   status: 'completed' | 'inprogress' | 'not_started';
   score: number | null;
   completedAt: string | null;
+  platformTimeFormatted?: string;
+  platformTimeMinutes?: number;
+  courseTimeFormatted?: string;
 }
 
 export function exportAchievementsExcel(params: {
@@ -93,6 +103,10 @@ export function exportAchievementsExcel(params: {
     'Reste timer ce mois',
     'Heures assignées en attente (h)',
     'Alignement 3h/mois',
+    'Temps passé plateforme',
+    'Temps plateforme (min)',
+    'Temps en cours',
+    'Dernière activité',
   ];
 
   const synthRows = learnerProfiles.map((p) => {
@@ -161,6 +175,8 @@ export function exportAchievementsExcel(params: {
             .join(' · ')
         : '—';
 
+    const timeStats = getLearnerTimeStats(p, progressList);
+
     return [
       p.full_name || p.username,
       p.username,
@@ -180,6 +196,10 @@ export function exportAchievementsExcel(params: {
       formatHoursToHm(timer.remainingTimerHours),
       timer.assignedPendingHours,
       statusLabel,
+      formatDurationSeconds(timeStats.totalSeconds),
+      formatMinutesDecimal(timeStats.totalSeconds),
+      formatDurationSeconds(timeStats.courseSeconds),
+      timeStats.lastActiveAt ? new Date(timeStats.lastActiveAt).toLocaleString('fr-FR') : '—',
     ];
   });
 
@@ -236,6 +256,9 @@ export function exportAchievementsExcel(params: {
     'Statut',
     'Score quiz (%)',
     'Date de validation',
+    'Temps passé plateforme',
+    'Temps plateforme (min)',
+    'Temps sur le cours',
   ];
 
   const detailRows = achievementRows.map((r) => [
@@ -261,6 +284,9 @@ export function exportAchievementsExcel(params: {
       : 'Non commencé',
     r.score !== null ? r.score : '',
     r.completedAt ? new Date(r.completedAt).toLocaleString('fr-FR') : '—',
+    r.platformTimeFormatted || '0m',
+    r.platformTimeMinutes ?? 0,
+    r.courseTimeFormatted || '—',
   ]);
 
   const wsDetail = XLSX.utils.aoa_to_sheet([
@@ -359,7 +385,149 @@ export function exportAchievementsExcel(params: {
   ];
   XLSX.utils.book_append_sheet(wb, wsGroups, 'Cohortes & Groupes');
 
+  // Feuille 4 : Temps d'occupation sur la plateforme
+  const timeHeaders = [
+    'Apprenant',
+    'Identifiant',
+    'Matricule',
+    'Type',
+    'Société',
+    'BU / Pôle',
+    'Fonction',
+    'Temps total plateforme',
+    'Temps total (minutes)',
+    'Temps total (heures)',
+    'Temps en cours',
+    'Temps ce mois-ci',
+    'Sessions',
+    'Dernière activité',
+  ];
+
+  const timeRows = learnerProfiles.map((p) => {
+    const ext = computeExternalAccessSummary(p);
+    const ts = getLearnerTimeStats(p, progressList);
+    return [
+      p.full_name || p.username,
+      p.username,
+      p.matricule || '',
+      ext.userType === 'externe' ? 'Externe' : 'Interne',
+      ext.userType === 'externe' ? ext.companyName || 'Non renseignée' : 'Connecteo (Interne)',
+      p.bu || '',
+      p.fonction || '',
+      formatDurationSeconds(ts.totalSeconds),
+      formatMinutesDecimal(ts.totalSeconds),
+      formatHoursDecimal(ts.totalSeconds),
+      formatDurationSeconds(ts.courseSeconds),
+      formatDurationSeconds(ts.monthSeconds),
+      ts.sessionsCount,
+      ts.lastActiveAt ? new Date(ts.lastActiveAt).toLocaleString('fr-FR') : '—',
+    ];
+  });
+
+  const wsTime = XLSX.utils.aoa_to_sheet([
+    ['TEMPS PASSÉ SUR LA PLATEFORME — CONNECTEO LEARNING'],
+    [`Export du ${new Date().toLocaleString('fr-FR')}`],
+    [],
+    timeHeaders,
+    ...timeRows,
+  ]);
+  wsTime['!cols'] = [
+    { wch: 24 },
+    { wch: 16 },
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 22 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 22 },
+    { wch: 20 },
+    { wch: 20 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 12 },
+    { wch: 22 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsTime, 'Temps Plateforme');
+
   const dateStr = new Date().toISOString().slice(0, 10);
   const baseName = filenamePrefix || 'Connecteo_Realisations_Apprenants';
   XLSX.writeFile(wb, `${baseName}_${dateStr}.xlsx`);
+}
+
+export function exportPlatformTimeExcel(params: {
+  rows: PlatformTimeExportRow[];
+  filterSummary?: string;
+}): void {
+  const { rows, filterSummary } = params;
+  const wb = XLSX.utils.book_new();
+  const headers = [
+    'Apprenant',
+    'Identifiant',
+    'Matricule',
+    'Type',
+    'Société',
+    'BU / Pôle',
+    'Fonction',
+    'Temps total plateforme',
+    'Temps total (minutes)',
+    'Temps total (heures)',
+    'Temps en cours de formation',
+    'Temps ce mois-ci',
+    'Sessions',
+    'Dernière activité',
+    'Formations terminées',
+    'Score moyen quiz (%)',
+  ];
+
+  const dataRows = rows.map((r) => [
+    r.learnerName,
+    r.username,
+    r.matricule || '',
+    r.userType === 'externe' ? 'Externe' : 'Interne',
+    r.userType === 'externe' ? r.companyName || 'Non renseignée' : 'Connecteo (Interne)',
+    r.bu || '',
+    r.fonction || '',
+    r.totalTimeFormatted,
+    r.totalMinutes,
+    r.totalHours,
+    r.courseTimeFormatted,
+    r.monthTimeFormatted,
+    r.sessionsCount,
+    r.lastActiveAt ? new Date(r.lastActiveAt).toLocaleString('fr-FR') : '—',
+    r.completedCourses,
+    r.avgScore !== null ? r.avgScore : '',
+  ]);
+
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['OCCUPATION & TEMPS PASSÉ SUR LA PLATEFORME — CONNECTEO LEARNING'],
+    [
+      `Export généré le ${new Date().toLocaleString('fr-FR')}${
+        filterSummary ? ` · Filtres : ${filterSummary}` : ''
+      }`,
+    ],
+    [],
+    headers,
+    ...dataRows,
+  ]);
+  ws['!cols'] = [
+    { wch: 24 },
+    { wch: 16 },
+    { wch: 14 },
+    { wch: 12 },
+    { wch: 22 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 22 },
+    { wch: 20 },
+    { wch: 20 },
+    { wch: 24 },
+    { wch: 18 },
+    { wch: 12 },
+    { wch: 22 },
+    { wch: 20 },
+    { wch: 20 },
+  ];
+  XLSX.utils.book_append_sheet(wb, ws, 'Temps Plateforme');
+  const dateStr = new Date().toISOString().slice(0, 10);
+  XLSX.writeFile(wb, `Connecteo_Temps_Plateforme_${dateStr}.xlsx`);
 }

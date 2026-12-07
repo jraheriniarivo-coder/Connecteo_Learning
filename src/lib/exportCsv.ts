@@ -228,3 +228,76 @@ export function exportSegmentCsv(params: {
   const filename = `connecteo_realisations_${segment}_${now.toISOString().slice(0, 10)}.csv`;
   downloadCsvFile(filename, csvRows);
 }
+
+export interface PlatformTimeExportRow {
+  learnerName: string;
+  username: string;
+  matricule: string;
+  userType: 'interne' | 'externe';
+  companyName: string;
+  bu: string;
+  fonction: string;
+  totalTimeFormatted: string;
+  totalMinutes: number;
+  totalHours: number;
+  courseTimeFormatted: string;
+  monthTimeFormatted: string;
+  sessionsCount: number;
+  lastActiveAt: string | null;
+  completedCourses: number;
+  avgScore: number | null;
+}
+
+export function exportPlatformTimeCsv(params: {
+  filterSummary?: string;
+  rows: PlatformTimeExportRow[];
+}): void {
+  const { filterSummary, rows } = params;
+  const now = new Date();
+
+  const csvRows: string[][] = [
+    ['COMPTEUR TEMPS PASSÉ SUR LA PLATEFORME — CONNECTEO LEARNING'],
+    ['Date export', now.toLocaleString('fr-FR')],
+    ...(filterSummary ? [['Filtres appliqués', filterSummary]] : []),
+    [],
+    [
+      'Apprenant',
+      'Identifiant',
+      'Matricule',
+      'Type',
+      'Société',
+      'BU / Pôle',
+      'Fonction',
+      'Temps total plateforme',
+      'Temps total (minutes)',
+      'Temps total (heures)',
+      'Temps en cours de formation',
+      'Temps ce mois-ci',
+      'Sessions',
+      'Dernière activité',
+      'Formations terminées',
+      'Score moyen quiz',
+    ],
+    ...rows.map((r) => [
+      r.learnerName,
+      r.username,
+      r.matricule || '—',
+      r.userType === 'externe' ? 'Externe' : 'Interne',
+      r.userType === 'externe' ? r.companyName || 'Non renseignée' : 'Connecteo (Interne)',
+      r.bu || '—',
+      r.fonction || '—',
+      r.totalTimeFormatted,
+      String(r.totalMinutes),
+      String(r.totalHours),
+      r.courseTimeFormatted,
+      r.monthTimeFormatted,
+      String(r.sessionsCount),
+      r.lastActiveAt ? new Date(r.lastActiveAt).toLocaleString('fr-FR') : '—',
+      String(r.completedCourses),
+      r.avgScore !== null ? `${r.avgScore}%` : '—',
+    ]),
+  ];
+
+  const filename = `temps_occupation_apprenants_${now.toISOString().slice(0, 10)}.csv`;
+  downloadCsvFile(filename, csvRows);
+}

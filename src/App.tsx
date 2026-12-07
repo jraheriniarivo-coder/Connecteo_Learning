@@ -18,6 +18,7 @@ import {
   isSupabaseNetworkError,
   isSupabasePermissionError,
   saveUserProfileResilient,
+  syncLearnerPlatformTimeToSupabase,
   SUPABASE_CONFIG_ERROR,
   SUPABASE_PERMISSIONS_SQL,
   supabaseClient,
@@ -37,6 +38,12 @@ import {
   mergeProfileWithLocalExternalMeta,
   normalizeUserCategory,
 } from './lib/externalAccess';
+import {
+  getLocalPlatformTime,
+  mergeProfileWithTimeMeta,
+  recordPlatformTimeDelta,
+} from './lib/platformTimeTracker';
+import { useRef } from 'react';
 
 export default function App() {
   const [user, setUser] = useState<UserSession | null>(() => {
@@ -91,6 +98,19 @@ export default function App() {
     course: Course;
     previewOnly: boolean;
   } | null>(null);
+  const [liveTimeStats, setLiveTimeStats] = useState<{
+    totalSeconds: number;
+    todaySeconds: number;
+  }>({ totalSeconds: 0, todaySeconds: 0 });
+  const timeTrackerRef = useRef<{
+    lastTickAt: number;
+    pendingSyncSeconds: number;
+    sessionKeyMarked: string;
+  }>({
+    lastTickAt: Date.now(),
+    pendingSyncSeconds: 0,
+    sessionKeyMarked: '',
+  });
 
   const loadAllData = useCallback(async (activeUser: UserSession | null) => {
     if (!activeUser) return;
@@ -131,7 +151,7 @@ export default function App() {
       const loadedCourses: Course[] = (coursesRes.data as Course[] | null) || [];
       const loadedProfiles: Profile[] = (
         (profilesRes.data as Profile[] | null) || []
-      ).map((p) => mergeProfileWithLocalExternalMeta(p));
+      ).map((p) => mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(p)));
       const loadedProgress: ProgressRecord[] = (progressRes.data as ProgressRecord[] | null) || [];
 
       // Groupes
@@ -192,6 +212,9 @@ export default function App() {
             extension_days: currentProfile?.extension_days ?? prev.extension_days ?? 0,
             extension_until: currentProfile?.extension_until ?? prev.extension_until ?? null,
             extension_reason: currentProfile?.extension_reason ?? prev.extension_reason ?? null,
+            time_spent_seconds:
+              currentProfile?.time_spent_seconds ?? prev.time_spent_seconds ?? 0,
+            last_active_at: currentProfile?.last_active_at ?? prev.last_active_at ?? null,
           };
           const same =
             prev.user_type === nextUser.user_type &&
@@ -200,7 +223,8 @@ export default function App() {
             prev.access_end_date === nextUser.access_end_date &&
             prev.extension_days === nextUser.extension_days &&
             prev.extension_until === nextUser.extension_until &&
-            prev.extension_reason === nextUser.extension_reason;
+            prev.extension_reason === nextUser.extension_reason &&
+            prev.time_spent_seconds === nextUser.time_spent_seconds;
           if (!same) {
             try {
               sessionStorage.setItem('sessionUser', JSON.stringify(nextUser));
@@ -274,6 +298,158 @@ export default function App() {
       void loadAllData(user);
     }
   }, [user, loadAllData]);
+
+  // Compteur de temps d'occupation sur la plateforme (apprenants / espace apprenant)
+  const activeProfileMatch = user
+    ? profiles.find(
+        (p) =>
+          p.username === user.username ||
+          (user.username === 'admin' && p.username === 'admin.test') ||
+          (user.username === 'test1' && p.username === 'test')
+      ) || null
+    : null;
+
+  const isTrackingLearnerTime = Boolean(
+    user &&
+      (user.role === 'apprenant' || workspaceMode === 'learner') &&
+      !(playingCourse && playingCourse.previewOnly)
+  );
+
+  useEffect(() => {
+    if (!user || !isTrackingLearnerTime) return;
+
+    const activeCourseId =
+      playingCourse && !playingCourse.previewOnly ? playingCourse.course.id : null;
+    const profileId = activeProfileMatch?.id || null;
+    const remoteBaseline = Math.max(
+      Number(activeProfileMatch?.time_spent_seconds) || 0,
+      Number(user.time_spent_seconds) || 0
+    );
+
+    const isNewSession = timeTrackerRef.current.sessionKeyMarked !== user.username;
+    if (isNewSession) {
+      timeTrackerRef.current.sessionKeyMarked = user.username;
+    }
+
+    const initialRec = recordPlatformTimeDelta({
+      profileId,
+      username: user.username,
+      deltaSeconds: 0,
+      isNewSession,
+      minBaselineSeconds: remoteBaseline,
+    });
+    setLiveTimeStats({
+      totalSeconds: initialRec.totalSeconds,
+      todaySeconds: initialRec.todaySeconds,
+    });
+
+    timeTrackerRef.current.lastTickAt = Date.now();
+
+    const flushDelta = (forceRemoteSync: boolean) => {
+      const now = Date.now();
+      const rawElapsedSec = Math.floor((now - timeTrackerRef.current.lastTickAt) / 1000);
+      timeTrackerRef.current.lastTickAt = now;
+
+      // Ignore sleep spikes (> 60s sans tick) si onglet masqué
+      const deltaSeconds =
+        document.visibilityState === 'visible' ? Math.max(0, Math.min(rawElapsedSec, 60)) : 0;
+
+      if (deltaSeconds <= 0 && !forceRemoteSync) return;
+
+      const updated = recordPlatformTimeDelta({
+        profileId,
+        username: user.username,
+        deltaSeconds,
+        courseId: activeCourseId,
+        minBaselineSeconds: remoteBaseline,
+      });
+
+      setLiveTimeStats({
+        totalSeconds: updated.totalSeconds,
+        todaySeconds: updated.todaySeconds,
+      });
+
+      if (profileId && deltaSeconds > 0) {
+        setProfiles((prev) =>
+          prev.map((p) =>
+            p.id === profileId
+              ? {
+                  ...p,
+                  time_spent_seconds: Math.max(
+                    Number(p.time_spent_seconds) || 0,
+                    updated.totalSeconds
+                  ),
+                  last_active_at: updated.lastActiveAt,
+                }
+              : p
+          )
+        );
+      }
+
+      timeTrackerRef.current.pendingSyncSeconds += deltaSeconds;
+      if (
+        (forceRemoteSync && timeTrackerRef.current.pendingSyncSeconds > 0) ||
+        timeTrackerRef.current.pendingSyncSeconds >= 30
+      ) {
+        timeTrackerRef.current.pendingSyncSeconds = 0;
+        const courseSec = activeCourseId
+          ? updated.byCourseSeconds[String(activeCourseId)] || 0
+          : undefined;
+        void syncLearnerPlatformTimeToSupabase({
+          profileId,
+          username: user.username,
+          totalSeconds: updated.totalSeconds,
+          lastActiveAt: updated.lastActiveAt,
+          courseId: activeCourseId,
+          courseSeconds: courseSec,
+        });
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      flushDelta(false);
+    }, 5000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushDelta(true);
+      } else {
+        timeTrackerRef.current.lastTickAt = Date.now();
+      }
+    };
+
+    const handlePageHide = () => {
+      flushDelta(true);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+      flushDelta(true);
+    };
+  }, [
+    user?.username,
+    user?.role,
+    isTrackingLearnerTime,
+    activeProfileMatch?.id,
+    playingCourse?.course.id,
+    playingCourse?.previewOnly,
+  ]);
+
+  useEffect(() => {
+    if (!user) return;
+    const local = getLocalPlatformTime([activeProfileMatch?.id, user.username]);
+    const total = Math.max(
+      local.totalSeconds,
+      Number(activeProfileMatch?.time_spent_seconds) || 0,
+      Number(user.time_spent_seconds) || 0
+    );
+    setLiveTimeStats({ totalSeconds: total, todaySeconds: local.todaySeconds });
+  }, [user?.username, activeProfileMatch?.id, activeProfileMatch?.time_spent_seconds]);
 
   const handleLogin = (loggedUser: UserSession) => {
     sessionStorage.setItem('sessionUser', JSON.stringify(loggedUser));
@@ -625,6 +801,8 @@ export default function App() {
             userEnrollments={userEnrollments}
             userPendingRequests={userPendingRequests}
             learnerProgress={learnerProgress}
+            platformTimeSeconds={liveTimeStats.totalSeconds}
+            todayTimeSeconds={liveTimeStats.todaySeconds}
             onNavigateTab={(tab) => setLearnerTab(tab)}
             onLaunchCourse={(course) =>
               setPlayingCourse({ course, previewOnly: false })

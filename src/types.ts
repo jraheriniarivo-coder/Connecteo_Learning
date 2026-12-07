@@ -15,6 +15,8 @@ export interface UserSession {
   extension_days?: number | null;
   extension_until?: string | null;
   extension_reason?: string | null;
+  time_spent_seconds?: number | null;
+  last_active_at?: string | null;
 }
 
 export type CourseTheme =
@@ -90,6 +92,8 @@ export interface Profile {
   extension_days?: number | null;
   extension_until?: string | null;
   extension_reason?: string | null;
+  time_spent_seconds?: number | null;
+  last_active_at?: string | null;
 }
 
 export interface GroupParticipant {
@@ -135,4 +139,5 @@ export interface ProgressRecord {
   completed: boolean;
   score?: number | null;
   completed_at?: string | null;
+  time_spent_seconds?: number | null;
 }

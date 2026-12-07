@@ -5,6 +5,7 @@ import {
   normalizeUserCategory,
   saveLocalExternalProfileMeta,
 } from './externalAccess';
+import { mergeProfileWithTimeMeta } from './platformTimeTracker';
 
 const DEFAULT_SUPABASE_URL = 'https://ctnazdgyvxfcrhbbirtw.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_6h_1Y7rSY-rA2apOor-nGA_K5Kkiggt';
@@ -31,7 +32,12 @@ ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS access_start_date
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS access_end_date text;
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS extension_days integer DEFAULT 0;
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS extension_until text;
-ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS extension_reason text;`;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS extension_reason text;
+
+-- Compteur de temps passé sur la plateforme (apprenants)
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS time_spent_seconds integer DEFAULT 0;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS last_active_at text;
+ALTER TABLE IF EXISTS public.progress ADD COLUMN IF NOT EXISTS time_spent_seconds integer DEFAULT 0;`;
 
 function resolveSupabaseConfig(): {
   url: string;
@@ -385,8 +391,10 @@ export async function ensureUserProfile(user: {
 
     if (existing) {
       return {
-        profile: mergeProfileWithLocalExternalMeta(
-          existing as { id: string; username: string; full_name?: string; role?: string }
+        profile: mergeProfileWithTimeMeta(
+          mergeProfileWithLocalExternalMeta(
+            existing as { id: string; username: string; full_name?: string; role?: string }
+          )
         ),
         error: null,
       };
@@ -424,7 +432,8 @@ export async function ensureUserProfile(user: {
 export async function saveCourseProgressResilient(
   userId: string,
   courseId: number,
-  score: number
+  score: number,
+  courseTimeSeconds?: number
 ): Promise<{ error: string | null }> {
   if (SUPABASE_CONFIG_ERROR) {
     return { error: SUPABASE_CONFIG_ERROR };
@@ -434,7 +443,7 @@ export async function saveCourseProgressResilient(
 
   const { data: existing, error: fetchErr } = await supabaseClient
     .from('progress')
-    .select('id')
+    .select('*')
     .eq('user_id', userId)
     .eq('course_id', courseId)
     .maybeSingle();
@@ -443,28 +452,129 @@ export async function saveCourseProgressResilient(
     return { error: formatSupabaseError(fetchErr.message) };
   }
 
-  if (existing && (existing as { id?: number | string }).id != null) {
-    const { error: updErr } = await supabaseClient
-      .from('progress')
-      .update({
-        completed: true,
-        score,
-        completed_at: completedAt,
-      })
-      .eq('id', (existing as { id: number | string }).id);
-
-    return { error: updErr ? formatSupabaseError(updErr.message) : null };
-  }
-
-  const { error: insErr } = await supabaseClient.from('progress').insert({
-    user_id: userId,
-    course_id: courseId,
+  const basePayload: Record<string, unknown> = {
     completed: true,
     score,
     completed_at: completedAt,
-  });
+  };
+  if (typeof courseTimeSeconds === 'number' && courseTimeSeconds > 0) {
+    const prevSec = Number((existing as { time_spent_seconds?: number | null } | null)?.time_spent_seconds) || 0;
+    basePayload.time_spent_seconds = Math.max(prevSec, Math.round(courseTimeSeconds));
+  }
 
-  return { error: insErr ? formatSupabaseError(insErr.message) : null };
+  if (existing && (existing as { id?: number | string }).id != null) {
+    const working = { ...basePayload };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { error: updErr } = await supabaseClient
+        .from('progress')
+        .update(working)
+        .eq('id', (existing as { id: number | string }).id);
+      if (!updErr) return { error: null };
+      if (
+        'time_spent_seconds' in working &&
+        (updErr.message || '').toLowerCase().includes('time_spent_seconds')
+      ) {
+        delete working.time_spent_seconds;
+        continue;
+      }
+      return { error: formatSupabaseError(updErr.message) };
+    }
+    return { error: null };
+  }
+
+  const workingInsert: Record<string, unknown> = {
+    user_id: userId,
+    course_id: courseId,
+    ...basePayload,
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { error: insErr } = await supabaseClient.from('progress').insert(workingInsert);
+    if (!insErr) return { error: null };
+    if (
+      'time_spent_seconds' in workingInsert &&
+      (insErr.message || '').toLowerCase().includes('time_spent_seconds')
+    ) {
+      delete workingInsert.time_spent_seconds;
+      continue;
+    }
+    return { error: formatSupabaseError(insErr.message) };
+  }
+
+  return { error: null };
+}
+
+/**
+ * Synchronise le compteur de temps passé sur la plateforme vers Supabase
+ * sans jamais interrompre l'expérience si les colonnes optionnelles ne sont pas encore créées.
+ */
+export async function syncLearnerPlatformTimeToSupabase(params: {
+  profileId?: string | null;
+  username?: string | null;
+  totalSeconds: number;
+  lastActiveAt?: string | null;
+  courseId?: number | null;
+  courseSeconds?: number | null;
+}): Promise<void> {
+  if (SUPABASE_CONFIG_ERROR) return;
+  const { profileId, username, totalSeconds, lastActiveAt, courseId, courseSeconds } = params;
+  const safeTotal = Math.max(0, Math.round(totalSeconds));
+  const safeLastActive = lastActiveAt || new Date().toISOString();
+
+  try {
+    let resolvedId = profileId || null;
+    if (!resolvedId && username) {
+      const { data } = await supabaseClient
+        .from('profiles')
+        .select('id')
+        .eq('username', username)
+        .maybeSingle();
+      resolvedId = (data as { id?: string } | null)?.id || null;
+    }
+
+    if (resolvedId) {
+      const payload: Record<string, unknown> = {
+        time_spent_seconds: safeTotal,
+        last_active_at: safeLastActive,
+      };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (Object.keys(payload).length === 0) break;
+        const { error } = await supabaseClient
+          .from('profiles')
+          .update(payload)
+          .eq('id', resolvedId);
+        if (!error) break;
+        const msg = (error.message || '').toLowerCase();
+        if (msg.includes('time_spent_seconds') && 'time_spent_seconds' in payload) {
+          delete payload.time_spent_seconds;
+          continue;
+        }
+        if (msg.includes('last_active_at') && 'last_active_at' in payload) {
+          delete payload.last_active_at;
+          continue;
+        }
+        break;
+      }
+
+      if (courseId && typeof courseSeconds === 'number' && courseSeconds > 0) {
+        const { data: progRow } = await supabaseClient
+          .from('progress')
+          .select('id, time_spent_seconds')
+          .eq('user_id', resolvedId)
+          .eq('course_id', courseId)
+          .maybeSingle();
+
+        if (progRow && (progRow as { id?: number | string }).id != null) {
+          const prevSec = Number((progRow as { time_spent_seconds?: number | null }).time_spent_seconds) || 0;
+          await supabaseClient
+            .from('progress')
+            .update({ time_spent_seconds: Math.max(prevSec, Math.round(courseSeconds)) })
+            .eq('id', (progRow as { id: number | string }).id);
+        }
+      }
+    }
+  } catch {
+    // Synchronisation silencieuse — les données locales restent préservées
+  }
 }
 
 

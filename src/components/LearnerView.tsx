@@ -32,6 +32,7 @@ import {
   computeExternalAccessSummary,
   formatShortDateFr,
 } from '../lib/externalAccess';
+import { formatDurationSeconds } from '../lib/platformTimeTracker';
 
 export type LearnerTab = 'dashboard' | 'catalogue' | 'mes-formations';
 
@@ -43,6 +44,8 @@ interface LearnerViewProps {
   userEnrollments: number[];
   userPendingRequests: number[];
   learnerProgress: ProgressRecord[];
+  platformTimeSeconds?: number;
+  todayTimeSeconds?: number;
   onNavigateTab: (tab: LearnerTab) => void;
   onLaunchCourse: (course: Course) => void;
   onRequestEnrollment: (courseId: number, reason: string) => Promise<{ error?: string }>;
@@ -71,6 +74,8 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   userEnrollments,
   userPendingRequests,
   learnerProgress,
+  platformTimeSeconds = 0,
+  todayTimeSeconds = 0,
   onNavigateTab,
   onLaunchCourse,
   onRequestEnrollment,
@@ -514,7 +519,13 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 <span className="text-base ml-1 font-bold text-[#71818a]">h</span>
               </div>
               <div className="text-[11px] text-[#71818a] tabular-nums">
-                {completedCount} formation(s) validée(s)
+                {completedCount} formation(s) validée(s) ·{' '}
+                <span className="font-semibold text-[#087c78]">
+                  Présence : {formatDurationSeconds(platformTimeSeconds)}
+                </span>
+                {todayTimeSeconds > 0
+                  ? ` (${formatDurationSeconds(todayTimeSeconds)} auj.)`
+                  : ''}
               </div>
             </article>
           </section>

@@ -4,6 +4,7 @@ import type { Profile } from '../types';
 import { exportLearnerSummaryCsv } from '../lib/exportCsv';
 import { formatHoursToHm, type LearnerMonthlyTimer } from '../lib/learningTimer';
 import { computeExternalAccessSummary, formatShortDateFr } from '../lib/externalAccess';
+import { formatDurationSeconds, getLocalPlatformTime } from '../lib/platformTimeTracker';
 
 export interface LearnerAssignmentItem {
   courseId: number;
@@ -36,6 +37,11 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
   if (!profile) return null;
 
   const accessSummary = computeExternalAccessSummary(profile);
+  const localTime = getLocalPlatformTime([profile.id, profile.username]);
+  const platformSeconds = Math.max(
+    Number(profile.time_spent_seconds) || 0,
+    localTime.totalSeconds
+  );
   const completedCount = items.filter((i) => i.completed).length;
   const scored = items.filter((i) => typeof i.score === 'number');
   const avgScore =
@@ -78,7 +84,7 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
 
         {/* Summary metrics */}
         <div className="px-6 py-4 border-b border-[#edf3f4] space-y-3 bg-white">
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="p-3 rounded-lg border border-[#e4ecee] bg-[#fbfdfd]">
               <p className="text-[11px] font-semibold text-[#6f7d81]">Assignées</p>
               <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
@@ -95,6 +101,12 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
               <p className="text-[11px] font-semibold text-[#6f7d81]">Score moyen</p>
               <p className="text-xl font-black text-[#096475] mt-0.5 tabular-nums">
                 {avgScore != null ? `${avgScore}%` : '—'}
+              </p>
+            </div>
+            <div className="p-3 rounded-lg border border-[#cce7e5] bg-[#f6fbfb]">
+              <p className="text-[11px] font-semibold text-[#087c78]">Temps plateforme</p>
+              <p className="text-lg font-black text-[#087c78] mt-0.5 tabular-nums">
+                {formatDurationSeconds(platformSeconds)}
               </p>
             </div>
           </div>
