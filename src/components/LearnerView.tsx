@@ -28,6 +28,10 @@ import {
   formatHoursToHm,
   getEndOfMonthCountdown,
 } from '../lib/learningTimer';
+import {
+  computeExternalAccessSummary,
+  formatShortDateFr,
+} from '../lib/externalAccess';
 
 export type LearnerTab = 'dashboard' | 'catalogue' | 'mes-formations';
 
@@ -94,6 +98,26 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     }, 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  const externalAccess = useMemo(
+    () =>
+      computeExternalAccessSummary({
+        username: user.username,
+        user_type: user.user_type,
+        company_name: user.company_name,
+        access_start_date: user.access_start_date,
+        access_end_date: user.access_end_date,
+        extension_days: user.extension_days,
+        extension_until: user.extension_until,
+        extension_reason: user.extension_reason,
+      }),
+    [user]
+  );
+
+  const launchCourseIfAccessible = (course: Course) => {
+    if (!externalAccess.isAccessible) return;
+    onLaunchCourse(course);
+  };
 
   const publishedCourses = useMemo(
     () => courses.filter((c) => !c.status || c.status === 'published'),
@@ -342,6 +366,48 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
 
   return (
     <div className="space-y-5">
+      {externalAccess.userType === 'externe' && (
+        <div
+          className={`connecteo-panel p-4 border ${
+            externalAccess.isAccessible
+              ? 'border-[#cce1e1] bg-[#f6fbfb]'
+              : 'border-[#f0c9c5] bg-[#fdf2f1]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5">
+              <p className="font-extrabold text-[#096475]">
+                Espace Entreprise Externe
+                {externalAccess.companyName ? ` · ${externalAccess.companyName}` : ''}
+              </p>
+              <p className="text-[#5d6c71] tabular-nums">
+                {externalAccess.startDate || externalAccess.effectiveEndDate
+                  ? `Période d'accès : ${formatShortDateFr(
+                      externalAccess.startDate
+                    )} → ${formatShortDateFr(externalAccess.effectiveEndDate)}`
+                  : 'Accès ouvert sans échéance'}
+                {externalAccess.hasExtension
+                  ? ` · Extension congés (${
+                      externalAccess.extensionDays > 0
+                        ? `+${externalAccess.extensionDays}j`
+                        : `jusqu'au ${formatShortDateFr(externalAccess.extensionUntil)}`
+                    })`
+                  : ''}
+              </p>
+            </div>
+            <span
+              className={`font-bold ${
+                externalAccess.isAccessible ? 'text-[#087c78]' : 'text-[#c0392b]'
+              }`}
+            >
+              {externalAccess.isAccessible
+                ? externalAccess.statusLabel
+                : `${externalAccess.statusLabel} — Contactez votre formateur Connecteo pour prolonger votre accès`}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* TABLEAU DE BORD APPRENANT */}
       {activeTab === 'dashboard' && (
         <div className="space-y-5">
@@ -680,8 +746,9 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
 
                           <button
                             type="button"
-                            onClick={() => onLaunchCourse(course)}
-                            className="mt-3 w-full h-8 rounded-md border border-[#dfe9e9] bg-white hover:bg-[#effaf8] text-[#087f7a] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                            disabled={!externalAccess.isAccessible}
+                            onClick={() => launchCourseIfAccessible(course)}
+                            className="mt-3 w-full h-8 rounded-md border border-[#dfe9e9] bg-white hover:bg-[#effaf8] disabled:opacity-50 disabled:cursor-not-allowed text-[#087f7a] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                           >
                             <span>
                               {pct === 100
@@ -789,8 +856,9 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           </span>
                           <button
                             type="button"
-                            onClick={() => onLaunchCourse(course)}
-                            className="font-bold text-[#087c78] hover:underline cursor-pointer"
+                            disabled={!externalAccess.isAccessible}
+                            onClick={() => launchCourseIfAccessible(course)}
+                            className="font-bold text-[#087c78] hover:underline disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                           >
                             {completed ? 'Revoir' : 'Passer le quiz →'}
                           </button>
@@ -1091,8 +1159,9 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         return (
                           <button
                             type="button"
-                            onClick={() => onLaunchCourse(selectedCourse)}
-                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                            disabled={!externalAccess.isAccessible}
+                            onClick={() => launchCourseIfAccessible(selectedCourse)}
+                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-4 h-4" />
                             <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
@@ -1118,8 +1187,9 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         return (
                           <button
                             type="button"
-                            onClick={() => onLaunchCourse(selectedCourse)}
-                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                            disabled={!externalAccess.isAccessible}
+                            onClick={() => launchCourseIfAccessible(selectedCourse)}
+                            className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-4 h-4" />
                             <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
@@ -1141,12 +1211,14 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       return (
                         <button
                           type="button"
+                          disabled={!externalAccess.isAccessible}
                           onClick={() => {
+                            if (!externalAccess.isAccessible) return;
                             setRequestCourse(selectedCourse);
                             setRequestReason('');
                             setRequestMsg('');
                           }}
-                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Send className="w-4 h-4" />
                           <span>Demander l&apos;inscription</span>
@@ -1158,8 +1230,9 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       return (
                         <button
                           type="button"
-                          onClick={() => onLaunchCourse(selectedCourse)}
-                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                          disabled={!externalAccess.isAccessible}
+                          onClick={() => launchCourseIfAccessible(selectedCourse)}
+                          className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Play className="w-4 h-4" />
                           <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
@@ -1383,8 +1456,9 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       <div className="mt-2 flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => onLaunchCourse(course)}
-                          className="h-9 flex-1 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
+                          disabled={!externalAccess.isAccessible}
+                          onClick={() => launchCourseIfAccessible(course)}
+                          className="h-9 flex-1 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
                         >
                           {pct === 100
                             ? 'Revoir'

@@ -1,8 +1,9 @@
 import React from 'react';
-import { X, Download, CheckCircle2, Clock } from 'lucide-react';
+import { X, Download, CheckCircle2, Clock, Building2, CalendarClock } from 'lucide-react';
 import type { Profile } from '../types';
 import { exportLearnerSummaryCsv } from '../lib/exportCsv';
 import { formatHoursToHm, type LearnerMonthlyTimer } from '../lib/learningTimer';
+import { computeExternalAccessSummary, formatShortDateFr } from '../lib/externalAccess';
 
 export interface LearnerAssignmentItem {
   courseId: number;
@@ -22,6 +23,7 @@ interface LearnerProfileDrawerProps {
   items: LearnerAssignmentItem[];
   monthlyTimer?: LearnerMonthlyTimer;
   onClose: () => void;
+  onExtendAccess?: (profile: Profile) => void;
 }
 
 export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
@@ -29,9 +31,11 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
   items,
   monthlyTimer,
   onClose,
+  onExtendAccess,
 }) => {
   if (!profile) return null;
 
+  const accessSummary = computeExternalAccessSummary(profile);
   const completedCount = items.filter((i) => i.completed).length;
   const scored = items.filter((i) => typeof i.score === 'number');
   const avgScore =
@@ -51,6 +55,8 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
             </h3>
             <p className="text-xs text-[#6f7d81] truncate mt-0.5">
               {[
+                accessSummary.userType === 'externe' ? 'Externe' : 'Interne',
+                accessSummary.companyName || null,
                 profile.username ? `@${profile.username}` : null,
                 profile.matricule ? `Matricule ${profile.matricule}` : null,
                 profile.bu,
@@ -92,6 +98,62 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
               </p>
             </div>
           </div>
+
+          {accessSummary.userType === 'externe' && (
+            <div className="p-3.5 rounded-xl border border-[#cce1e1] bg-[#f6fbfb] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#096475]">
+                  <Building2 className="w-4 h-4 shrink-0" />
+                  <span>{accessSummary.companyName || 'Entreprise externe'}</span>
+                </div>
+                {onExtendAccess && (
+                  <button
+                    type="button"
+                    onClick={() => onExtendAccess(profile)}
+                    className="h-7 px-2.5 rounded-md border border-[#d6ecea] bg-white hover:bg-[#00afa9] hover:text-white text-[#087c78] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <CalendarClock className="w-3.5 h-3.5" />
+                    <span>Prolonger l&apos;accès</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#5d6c71] tabular-nums">
+                <span>
+                  Fenêtre :{' '}
+                  <strong className="text-[#172b36]">
+                    {accessSummary.startDate || accessSummary.effectiveEndDate
+                      ? `${formatShortDateFr(accessSummary.startDate)} → ${formatShortDateFr(
+                          accessSummary.effectiveEndDate
+                        )}`
+                      : 'Ouvert sans échéance'}
+                  </strong>
+                </span>
+                <span
+                  className={`font-bold ${
+                    accessSummary.status === 'expired'
+                      ? 'text-[#c0392b]'
+                      : accessSummary.status === 'extended'
+                      ? 'text-[#087c78]'
+                      : 'text-[#172b36]'
+                  }`}
+                >
+                  {accessSummary.statusLabel}
+                </span>
+              </div>
+
+              {accessSummary.hasExtension && (
+                <p className="text-[11px] text-[#087c78]">
+                  Extension congés appliquée :{' '}
+                  {accessSummary.extensionDays > 0 ? `+${accessSummary.extensionDays} jour(s)` : ''}
+                  {accessSummary.extensionUntil
+                    ? ` jusqu'au ${formatShortDateFr(accessSummary.extensionUntil)}`
+                    : ''}
+                  {accessSummary.extensionReason ? ` · ${accessSummary.extensionReason}` : ''}
+                </p>
+              )}
+            </div>
+          )}
 
           {monthlyTimer && (
             <div className="p-3.5 rounded-xl border border-[#dce7e9] bg-[#f8fbfb] space-y-2">

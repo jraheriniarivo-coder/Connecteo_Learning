@@ -1,4 +1,5 @@
 export type UserRole = 'admin' | 'formateur' | 'apprenant';
+export type UserCategory = 'interne' | 'externe';
 
 export type InteractiveFormat = 'slides' | 'tabs' | 'accordion';
 export type CourseBrandMode = 'original' | 'connecteo';
@@ -7,6 +8,13 @@ export interface UserSession {
   username: string;
   name: string;
   role: UserRole;
+  user_type?: UserCategory;
+  company_name?: string | null;
+  access_start_date?: string | null;
+  access_end_date?: string | null;
+  extension_days?: number | null;
+  extension_until?: string | null;
+  extension_reason?: string | null;
 }
 
 export type CourseTheme =
@@ -75,6 +83,13 @@ export interface Profile {
   bu?: string;
   fonction?: string;
   role?: string;
+  user_type?: UserCategory;
+  company_name?: string | null;
+  access_start_date?: string | null;
+  access_end_date?: string | null;
+  extension_days?: number | null;
+  extension_until?: string | null;
+  extension_reason?: string | null;
 }
 
 export interface GroupParticipant {

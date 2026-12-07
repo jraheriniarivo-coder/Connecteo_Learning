@@ -142,3 +142,89 @@ export function exportLearnerSummaryCsv(params: {
     .slice(0, 10)}.csv`;
   downloadCsvFile(filename, rows);
 }
+
+export function exportSegmentCsv(params: {
+  segment: 'interne' | 'externe';
+  filterLabel: string;
+  rows: Array<{
+    learnerName: string;
+    username: string;
+    bu: string;
+    companyName: string;
+    accessWindow: string;
+    extensionSummary: string;
+    courseTitle: string;
+    groupName: string;
+    statusLabel: string;
+    score: number | null;
+    completedAt: string | null;
+  }>;
+}): void {
+  const { segment, filterLabel, rows } = params;
+  const now = new Date();
+  const title =
+    segment === 'externe'
+      ? 'EXTRACTION RÉALISATIONS EXTERNES — CONNECTEO LEARNING'
+      : 'EXTRACTION RÉALISATIONS INTERNES — CONNECTEO LEARNING';
+
+  const header =
+    segment === 'externe'
+      ? [
+          'Apprenant',
+          'Identifiant',
+          'Société',
+          'Fenêtre accès',
+          'Extension congés',
+          'Formation',
+          'Groupe / Session',
+          'Statut',
+          'Score quiz',
+          'Date de validation',
+        ]
+      : [
+          'Apprenant',
+          'Identifiant',
+          'BU / Pôle',
+          'Formation',
+          'Groupe / Session',
+          'Statut',
+          'Score quiz',
+          'Date de validation',
+        ];
+
+  const csvRows: string[][] = [
+    [title],
+    ['Date export', now.toLocaleString('fr-FR')],
+    ...(filterLabel ? [['Filtre appliqué', filterLabel]] : []),
+    [],
+    header,
+    ...rows.map((r) =>
+      segment === 'externe'
+        ? [
+            r.learnerName,
+            r.username,
+            r.companyName || '—',
+            r.accessWindow || '—',
+            r.extensionSummary || '—',
+            r.courseTitle,
+            r.groupName || '—',
+            r.statusLabel,
+            r.score != null ? `${r.score}%` : '—',
+            r.completedAt ? new Date(r.completedAt).toLocaleString('fr-FR') : '—',
+          ]
+        : [
+            r.learnerName,
+            r.username,
+            r.bu || '—',
+            r.courseTitle,
+            r.groupName || '—',
+            r.statusLabel,
+            r.score != null ? `${r.score}%` : '—',
+            r.completedAt ? new Date(r.completedAt).toLocaleString('fr-FR') : '—',
+          ]
+    ),
+  ];
+
+  const filename = `connecteo_realisations_${segment}_${now.toISOString().slice(0, 10)}.csv`;
+  downloadCsvFile(filename, csvRows);
+}

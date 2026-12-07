@@ -1,6 +1,11 @@
 import * as XLSX from 'xlsx';
-import type { Course, EnrollmentGroup, Profile, ProgressRecord } from '../types';
+import type { Course, EnrollmentGroup, Profile, ProgressRecord, UserCategory } from '../types';
 import { parseDurationHours } from './i18n';
+import {
+  computeExternalAccessSummary,
+  formatShortDateFr,
+  normalizeUserCategory,
+} from './externalAccess';
 import {
   buildLearnerTimersMap,
   formatHoursToHm,
@@ -15,6 +20,10 @@ export interface AchievementExportRow {
   matricule: string;
   bu: string;
   fonction: string;
+  userType?: UserCategory;
+  companyName?: string;
+  accessWindow?: string;
+  extensionSummary?: string;
   courseId: number;
   courseTitle: string;
   theme: string;
@@ -34,6 +43,8 @@ export function exportAchievementsExcel(params: {
   achievementRows: AchievementExportRow[];
   monthKey?: string;
   filterSummary?: string;
+  segmentFilter?: UserCategory;
+  filenamePrefix?: string;
 }): void {
   const {
     profiles,
@@ -43,6 +54,8 @@ export function exportAchievementsExcel(params: {
     achievementRows,
     monthKey = getMonthKey(),
     filterSummary,
+    segmentFilter,
+    filenamePrefix,
   } = params;
 
   const wb = XLSX.utils.book_new();
@@ -54,15 +67,20 @@ export function exportAchievementsExcel(params: {
     monthKey,
   });
 
-  // Feuille 1 : Synthèse par apprenant (avec Timer 3h / mois & scores quiz)
-  const learnerProfiles = profiles.filter(
-    (p) => (p.role || 'apprenant').toLowerCase() === 'apprenant'
-  );
+  // Feuille 1 : Synthèse par apprenant (avec Type Interne/Externe, Société & Timer 3h / mois)
+  const learnerProfiles = profiles.filter((p) => {
+    if ((p.role || 'apprenant').toLowerCase() !== 'apprenant') return false;
+    if (segmentFilter && normalizeUserCategory(p) !== segmentFilter) return false;
+    return true;
+  });
 
   const synthHeaders = [
     'Apprenant',
     'Identifiant',
     'Matricule',
+    'Type',
+    'Société',
+    'Fenêtre accès / Extension',
     'BU / Pôle',
     'Fonction',
     'Formations assignées',
@@ -79,6 +97,7 @@ export function exportAchievementsExcel(params: {
 
   const synthRows = learnerProfiles.map((p) => {
     const timer = timersMap[p.id];
+    const extSummary = computeExternalAccessSummary(p);
     const pCoursesSet = new Set<number>();
     groups.forEach((g) => {
       if (
@@ -124,10 +143,31 @@ export function exportAchievementsExcel(params: {
         ? 'Aligné (cours suffisants)'
         : `À compléter (+${formatHoursToHm(timer.missingAssignmentHours)})`;
 
+    const extWindowText =
+      extSummary.userType === 'externe'
+        ? [
+            extSummary.startDate || extSummary.effectiveEndDate
+              ? `${formatShortDateFr(extSummary.startDate)} → ${formatShortDateFr(
+                  extSummary.effectiveEndDate
+                )}`
+              : 'Sans échéance',
+            extSummary.hasExtension
+              ? extSummary.extensionDays > 0
+                ? `+${extSummary.extensionDays}j congés`
+                : `Prolongé ${formatShortDateFr(extSummary.extensionUntil)}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : '—';
+
     return [
       p.full_name || p.username,
       p.username,
       p.matricule || '',
+      extSummary.userType === 'externe' ? 'Externe' : 'Interne',
+      extSummary.userType === 'externe' ? extSummary.companyName || '—' : 'Connecteo (Interne)',
+      extWindowText,
       p.bu || '',
       p.fonction || '',
       assignedCount,
@@ -158,6 +198,9 @@ export function exportAchievementsExcel(params: {
     { wch: 24 },
     { wch: 16 },
     { wch: 14 },
+    { wch: 12 },
+    { wch: 22 },
+    { wch: 28 },
     { wch: 16 },
     { wch: 18 },
     { wch: 18 },
@@ -178,6 +221,10 @@ export function exportAchievementsExcel(params: {
     'Apprenant',
     'Identifiant',
     'Matricule',
+    'Type',
+    'Société',
+    'Fenêtre accès',
+    'Extension congés',
     'BU / Pôle',
     'Fonction',
     'Formation',
@@ -195,6 +242,10 @@ export function exportAchievementsExcel(params: {
     r.learnerName,
     r.username,
     r.matricule,
+    r.userType === 'externe' ? 'Externe' : 'Interne',
+    r.userType === 'externe' ? r.companyName || '—' : 'Connecteo (Interne)',
+    r.accessWindow || '—',
+    r.extensionSummary || '—',
     r.bu,
     r.fonction,
     r.courseTitle,
@@ -223,6 +274,10 @@ export function exportAchievementsExcel(params: {
     { wch: 24 },
     { wch: 16 },
     { wch: 14 },
+    { wch: 12 },
+    { wch: 22 },
+    { wch: 24 },
+    { wch: 22 },
     { wch: 16 },
     { wch: 18 },
     { wch: 30 },
@@ -305,5 +360,6 @@ export function exportAchievementsExcel(params: {
   XLSX.utils.book_append_sheet(wb, wsGroups, 'Cohortes & Groupes');
 
   const dateStr = new Date().toISOString().slice(0, 10);
-  XLSX.writeFile(wb, `Connecteo_Realisations_Apprenants_${dateStr}.xlsx`);
+  const baseName = filenamePrefix || 'Connecteo_Realisations_Apprenants';
+  XLSX.writeFile(wb, `${baseName}_${dateStr}.xlsx`);
 }

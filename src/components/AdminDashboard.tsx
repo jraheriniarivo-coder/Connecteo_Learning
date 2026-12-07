@@ -17,6 +17,7 @@ import {
   FileSpreadsheet,
   Timer,
   Lock,
+  CalendarClock,
 } from 'lucide-react';
 import type {
   Course,
@@ -25,17 +26,23 @@ import type {
   ProgressRecord,
   UserRole,
 } from '../types';
-import { UserModal } from './UserModal';
+import { ExternalExtensionModal, UserModal } from './UserModal';
 import {
   LearnerProfileDrawer,
   type LearnerAssignmentItem,
 } from './LearnerProfileDrawer';
 import { ActivityChart } from './ActivityChart';
+import { GlobalSegmentAnalytics } from './GlobalSegmentAnalytics';
 import { downloadCsvFile, exportCourseGroupCsv } from '../lib/exportCsv';
 import {
   exportAchievementsExcel,
   type AchievementExportRow,
 } from '../lib/exportExcel';
+import {
+  computeExternalAccessSummary,
+  formatShortDateFr,
+  normalizeUserCategory,
+} from '../lib/externalAccess';
 import {
   buildLearnerTimersMap,
   formatHoursToHm,
@@ -122,15 +129,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterSession, setFilterSession] = useState('');
   const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<number | null>(null);
 
+  // Sous-rubrique Vue globale : Vue d'ensemble / Interne / Externe
+  const [globalSegment, setGlobalSegment] = useState<'overview' | 'interne' | 'externe'>('overview');
+
   // User filters, modal & CSV import
   const [profileSearch, setProfileSearch] = useState('');
   const [profileBu, setProfileBu] = useState('');
   const [profileRole, setProfileRole] = useState('');
+  const [profileCategory, setProfileCategory] = useState('');
+  const [profileCompany, setProfileCompany] = useState('');
   const [underGoalOnly, setUnderGoalOnly] = useState(false);
   const [importStatus, setImportStatus] = useState<{ type: 'loading' | 'success' | 'error'; text: string } | null>(null);
   const [confirmDeleteAllUsers, setConfirmDeleteAllUsers] = useState(false);
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<Profile | null>(null);
+  const [extendingProfile, setExtendingProfile] = useState<Profile | null>(null);
   const [hoveredProfileId, setHoveredProfileId] = useState<string | null>(null);
   const [inspectedProfileId, setInspectedProfileId] = useState<string | null>(null);
   const csvInputRef = useRef<HTMLInputElement>(null);
@@ -147,6 +160,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [extractGroupName, setExtractGroupName] = useState('');
   const [extractBu, setExtractBu] = useState('');
   const [extractStatus, setExtractStatus] = useState('');
+  const [extractCategory, setExtractCategory] = useState('');
   const [extractPreviewMode, setExtractPreviewMode] = useState<'details' | 'timers'>('details');
 
   // Derived Global KPIs
@@ -304,6 +318,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [profiles]
   );
 
+  const uniqueCompanies = useMemo(
+    () =>
+      Array.from(
+        new Set(profiles.map((p) => (p.company_name || '').trim()).filter(Boolean))
+      ).sort(),
+    [profiles]
+  );
+
+  const internalLearnersCount = useMemo(
+    () =>
+      profiles.filter(
+        (p) =>
+          (p.role || 'apprenant').toLowerCase() !== 'admin' &&
+          normalizeUserCategory(p) === 'interne'
+      ).length,
+    [profiles]
+  );
+
+  const externalLearnersCount = useMemo(
+    () =>
+      profiles.filter(
+        (p) =>
+          (p.role || 'apprenant').toLowerCase() !== 'admin' &&
+          normalizeUserCategory(p) === 'externe'
+      ).length,
+    [profiles]
+  );
+
   const learnerTimersMap = useMemo(
     () => buildLearnerTimersMap({ profiles, courses, groups, progressList }),
     [profiles, courses, groups, progressList]
@@ -324,14 +366,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const filteredProfiles = useMemo(() => {
     const q = profileSearch.trim().toLowerCase();
     return profiles.filter((p) => {
+      const cat = normalizeUserCategory(p);
       const matchText =
         !q ||
         (p.full_name || '').toLowerCase().includes(q) ||
         (p.username || '').toLowerCase().includes(q) ||
-        (p.matricule || '').toLowerCase().includes(q);
+        (p.matricule || '').toLowerCase().includes(q) ||
+        (p.company_name || '').toLowerCase().includes(q);
       const matchBu = !profileBu || p.bu === profileBu;
       const matchRole = !profileRole || (p.role || '').toLowerCase() === profileRole;
-      if (!matchText || !matchBu || !matchRole) return false;
+      const matchCategory = !profileCategory || cat === profileCategory;
+      const matchCompany =
+        !profileCompany || (p.company_name || '').trim() === profileCompany;
+      if (!matchText || !matchBu || !matchRole || !matchCategory || !matchCompany) return false;
       if (underGoalOnly) {
         const timer = learnerTimersMap[p.id];
         if (
@@ -344,7 +391,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       return true;
     });
-  }, [profiles, profileSearch, profileBu, profileRole, underGoalOnly, learnerTimersMap]);
+  }, [
+    profiles,
+    profileSearch,
+    profileBu,
+    profileRole,
+    profileCategory,
+    profileCompany,
+    underGoalOnly,
+    learnerTimersMap,
+  ]);
 
   // Formations assignées + obligatoires par apprenant (pour survol + fiche détaillée)
   const learnerAssignmentsMap = useMemo(() => {
@@ -590,6 +646,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const dedupKey = `${uid}__${g.coursId}__${g.nom}`;
         if (seenKeys.has(dedupKey)) return;
         seenKeys.add(dedupKey);
+        const ext = computeExternalAccessSummary(prof);
 
         rows.push({
           learnerId: uid,
@@ -598,6 +655,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           matricule: prof?.matricule || part.matricule || '',
           bu: prof?.bu || part.bu || '',
           fonction: prof?.fonction || part.fonction || '',
+          userType: ext.userType,
+          companyName: ext.userType === 'externe' ? ext.companyName || 'Non renseignée' : 'Connecteo (Interne)',
+          accessWindow:
+            ext.userType === 'externe'
+              ? ext.startDate || ext.effectiveEndDate
+                ? `${formatShortDateFr(ext.startDate)} → ${formatShortDateFr(ext.effectiveEndDate)}`
+                : 'Sans échéance'
+              : '—',
+          extensionSummary:
+            ext.userType === 'externe' && ext.hasExtension
+              ? ext.extensionDays > 0
+                ? `+${ext.extensionDays}j (${ext.extensionReason || 'Congés'})`
+                : `Jusqu'au ${formatShortDateFr(ext.extensionUntil)}`
+              : '—',
           courseId: g.coursId,
           courseTitle: course?.title || `Cours #${g.coursId}`,
           theme: course?.theme || '',
@@ -620,6 +691,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       );
       if (alreadyInGroups) return;
       const course = courses.find((c) => c.id === r.course_id);
+      const ext = computeExternalAccessSummary(prof);
       rows.push({
         learnerId: uid,
         learnerName: prof?.full_name || prof?.username || r.user_id,
@@ -627,6 +699,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         matricule: prof?.matricule || '',
         bu: prof?.bu || '',
         fonction: prof?.fonction || '',
+        userType: ext.userType,
+        companyName: ext.userType === 'externe' ? ext.companyName || 'Non renseignée' : 'Connecteo (Interne)',
+        accessWindow:
+          ext.userType === 'externe'
+            ? ext.startDate || ext.effectiveEndDate
+              ? `${formatShortDateFr(ext.startDate)} → ${formatShortDateFr(ext.effectiveEndDate)}`
+              : 'Sans échéance'
+            : '—',
+        extensionSummary:
+          ext.userType === 'externe' && ext.hasExtension
+            ? ext.extensionDays > 0
+              ? `+${ext.extensionDays}j (${ext.extensionReason || 'Congés'})`
+              : `Jusqu'au ${formatShortDateFr(ext.extensionUntil)}`
+            : '—',
         courseId: r.course_id,
         courseTitle: course?.title || `Cours #${r.course_id}`,
         theme: course?.theme || '',
@@ -644,6 +730,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (extractGroupName && row.groupName !== extractGroupName) return false;
       if (extractBu && row.bu !== extractBu) return false;
       if (extractStatus && row.status !== extractStatus) return false;
+      if (extractCategory && row.userType !== extractCategory) return false;
       return true;
     });
   }, [
@@ -655,6 +742,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     extractGroupName,
     extractBu,
     extractStatus,
+    extractCategory,
   ]);
 
   const learnerProfilesOnly = useMemo(
@@ -664,8 +752,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleDownloadUsersTemplateCsv = () => {
     const rows = [
-      ['full_name', 'username', 'matricule', 'bu', 'fonction', 'role', 'password'],
-      ['Marie Dupont', 'm.dupont', 'EMP-1042', 'Commercial', 'Conseiller', 'apprenant', 'Connecteo2026'],
+      [
+        'full_name',
+        'username',
+        'matricule',
+        'bu',
+        'fonction',
+        'role',
+        'user_type',
+        'company_name',
+        'access_start_date',
+        'access_end_date',
+        'extension_days',
+        'extension_reason',
+        'password',
+      ],
+      [
+        'Marie Dupont',
+        'm.dupont',
+        'EMP-1042',
+        'Commercial',
+        'Conseiller',
+        'apprenant',
+        'interne',
+        '',
+        '',
+        '',
+        '',
+        '',
+        'Connecteo2026',
+      ],
+      [
+        'Luc Martin',
+        'l.martin',
+        'EXT-201',
+        'Relation Client',
+        'Superviseur',
+        'apprenant',
+        'externe',
+        'Groupe Horizon',
+        '2026-04-01',
+        '2026-04-30',
+        '7',
+        'Congés annuels',
+        'Horizon2026',
+      ],
     ];
     downloadCsvFile('modele_utilisateurs_connecteo.csv', rows);
   };
@@ -785,6 +916,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const mapped: AchievementExportRow[] = filteredResults.map((r) => {
       const course = courses.find((c) => c.id === r.courseId);
       const prof = profiles.find((p) => p.id === r.userId || p.username === r.userId);
+      const ext = computeExternalAccessSummary(prof);
       return {
         learnerId: prof?.id || r.userId,
         learnerName: r.learnerName,
@@ -792,6 +924,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         matricule: r.matricule,
         bu: r.bu,
         fonction: r.fonction,
+        userType: ext.userType,
+        companyName: ext.userType === 'externe' ? ext.companyName || 'Non renseignée' : 'Connecteo (Interne)',
+        accessWindow:
+          ext.userType === 'externe'
+            ? ext.startDate || ext.effectiveEndDate
+              ? `${formatShortDateFr(ext.startDate)} → ${formatShortDateFr(ext.effectiveEndDate)}`
+              : 'Sans échéance'
+            : '—',
+        extensionSummary:
+          ext.userType === 'externe' && ext.hasExtension
+            ? ext.extensionDays > 0
+              ? `+${ext.extensionDays}j (${ext.extensionReason || 'Congés'})`
+              : `Jusqu'au ${formatShortDateFr(ext.extensionUntil)}`
+            : '—',
         courseId: r.courseId,
         courseTitle: r.courseTitle,
         theme: r.theme,
@@ -848,6 +994,75 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Sous-rubriques Vue globale : Vue d'ensemble / Interne / Externe */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#eef3f4]">
+              <button
+                type="button"
+                onClick={() => setGlobalSegment('overview')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  globalSegment === 'overview'
+                    ? 'bg-white text-[#087c78] shadow-xs'
+                    : 'text-[#5d6c71] hover:text-[#172b36]'
+                }`}
+              >
+                Vue d&apos;ensemble
+              </button>
+              <button
+                type="button"
+                onClick={() => setGlobalSegment('interne')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                  globalSegment === 'interne'
+                    ? 'bg-white text-[#087c78] shadow-xs'
+                    : 'text-[#5d6c71] hover:text-[#172b36]'
+                }`}
+              >
+                Réalisations Internes ({internalLearnersCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setGlobalSegment('externe')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                  globalSegment === 'externe'
+                    ? 'bg-white text-[#087c78] shadow-xs'
+                    : 'text-[#5d6c71] hover:text-[#172b36]'
+                }`}
+              >
+                Réalisations Externes ({externalLearnersCount})
+              </button>
+            </div>
+
+            {globalSegment === 'overview' && (
+              <div className="text-[11px] text-[#64767e] tabular-nums">
+                <strong className="text-[#172b36]">{internalLearnersCount}</strong> interne(s) ·{' '}
+                <strong className="text-[#096475]">{externalLearnersCount}</strong> externe(s) ({uniqueCompanies.length} société(s))
+              </div>
+            )}
+          </div>
+
+          {globalSegment === 'interne' ? (
+            <GlobalSegmentAnalytics
+              segment="interne"
+              courses={courses}
+              groups={groups}
+              profiles={profiles}
+              progressList={progressList}
+              onInspectProfile={(id) => setInspectedProfileId(id)}
+              onExtendExternalProfile={(prof) => setExtendingProfile(prof)}
+            />
+          ) : globalSegment === 'externe' ? (
+            <GlobalSegmentAnalytics
+              segment="externe"
+              courses={courses}
+              groups={groups}
+              profiles={profiles}
+              progressList={progressList}
+              onInspectProfile={(id) => setInspectedProfileId(id)}
+              onExtendExternalProfile={(prof) => setExtendingProfile(prof)}
+            />
+          ) : (
+            <>
 
           {/* 4 KPI Cards avec pastilles iconiques teintées */}
           <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1305,6 +1520,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
           </div>
+            </>
+          )}
         </div>
       )}
 
@@ -1669,6 +1886,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             <select
+              value={profileCategory}
+              onChange={(e) => {
+                setProfileCategory(e.target.value);
+                if (e.target.value === 'interne') setProfileCompany('');
+              }}
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white font-medium text-[#172b36]"
+            >
+              <option value="">Tous types (Interne / Externe)</option>
+              <option value="interne">Interne</option>
+              <option value="externe">Externe</option>
+            </select>
+
+            {uniqueCompanies.length > 0 && (
+              <select
+                value={profileCompany}
+                onChange={(e) => setProfileCompany(e.target.value)}
+                className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
+              >
+                <option value="">Toutes les sociétés</option>
+                {uniqueCompanies.map((comp) => (
+                  <option key={comp} value={comp}>
+                    {comp}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <select
               value={profileBu}
               onChange={(e) => setProfileBu(e.target.value)}
               className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
@@ -1711,6 +1956,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 setProfileSearch('');
                 setProfileBu('');
                 setProfileRole('');
+                setProfileCategory('');
+                setProfileCompany('');
                 setUnderGoalOnly(false);
               }}
               className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] text-xs font-bold text-[#087c78] cursor-pointer whitespace-nowrap"
@@ -1729,6 +1976,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <thead>
                   <tr className="bg-[#f6f9fa] text-[#71818a] border-b border-[#e5ecee] uppercase text-[10px] tracking-wider">
                     <th className="py-3 px-4 font-bold">Nom complet</th>
+                    <th className="py-3 px-4 font-bold">Type / Société &amp; Accès</th>
                     <th className="py-3 px-4 font-bold">Identifiant</th>
                     <th className="py-3 px-4 font-bold">BU / Fonction</th>
                     <th className="py-3 px-4 font-bold">Rôle</th>
@@ -1740,7 +1988,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <tbody>
                   {filteredProfiles.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-10 text-center text-[#71818a]">
+                      <td colSpan={8} className="py-10 text-center text-[#71818a]">
                         Aucun utilisateur trouvé.
                       </td>
                     </tr>
@@ -1752,6 +2000,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       const timer = learnerTimersMap[p.id];
                       const roleLower = (p.role || 'apprenant').toLowerCase();
                       const canEditTarget = !isTrainer || roleLower === 'apprenant';
+                      const extSummary = computeExternalAccessSummary(p);
 
                       return (
                         <tr
@@ -1774,6 +2023,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 )}
                               </div>
                             </div>
+                          </td>
+                          <td className="py-3 px-4 min-w-[180px]">
+                            {extSummary.userType === 'externe' ? (
+                              <div className="space-y-0.5">
+                                <div className="font-bold text-[#096475]">
+                                  Externe
+                                  {extSummary.companyName ? ` · ${extSummary.companyName}` : ''}
+                                </div>
+                                <div className="text-[10px] font-mono-tabular text-[#5d6c71]">
+                                  {extSummary.startDate || extSummary.effectiveEndDate
+                                    ? `${formatShortDateFr(extSummary.startDate)} → ${formatShortDateFr(
+                                        extSummary.effectiveEndDate
+                                      )}`
+                                    : 'Ouvert sans échéance'}
+                                </div>
+                                <div
+                                  className={`text-[10px] font-semibold ${
+                                    extSummary.status === 'expired'
+                                      ? 'text-[#c0392b]'
+                                      : extSummary.status === 'extended'
+                                      ? 'text-[#087c78]'
+                                      : 'text-[#71818a]'
+                                  }`}
+                                >
+                                  {extSummary.statusLabel}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="font-semibold text-[#5d6c71]">Interne</span>
+                            )}
                           </td>
                           <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
                             {p.username || '—'}
@@ -1899,6 +2178,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <td className="py-3 px-4 text-right">
                             {canEditTarget ? (
                               <div className="inline-flex items-center gap-1.5">
+                                {extSummary.userType === 'externe' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setExtendingProfile(p)}
+                                    title="Prolonger l'accès externe (congés / absence)"
+                                    className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                  >
+                                    <CalendarClock className="w-3.5 h-3.5" />
+                                    <span>Prolonger</span>
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -2257,6 +2547,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </select>
 
             <select
+              value={extractCategory}
+              onChange={(e) => setExtractCategory(e.target.value)}
+              className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
+            >
+              <option value="">Tous types (Interne / Externe)</option>
+              <option value="interne">Interne</option>
+              <option value="externe">Externe</option>
+            </select>
+
+            <select
               value={extractStatus}
               onChange={(e) => setExtractStatus(e.target.value)}
               className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
@@ -2267,7 +2567,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <option value="not_started">Non commencé</option>
             </select>
 
-            {(extractCourseId || extractGroupName || extractBu || extractStatus) && (
+            {(extractCourseId || extractGroupName || extractBu || extractStatus || extractCategory) && (
               <button
                 type="button"
                 onClick={() => {
@@ -2275,6 +2575,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setExtractGroupName('');
                   setExtractBu('');
                   setExtractStatus('');
+                  setExtractCategory('');
                 }}
                 className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] text-xs font-bold text-[#087c78] cursor-pointer whitespace-nowrap"
               >
@@ -2462,7 +2763,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </tr>
                     ) : (
                       learnerProfilesOnly
-                        .filter((p) => !extractBu || p.bu === extractBu)
+                        .filter(
+                          (p) =>
+                            (!extractBu || p.bu === extractBu) &&
+                            (!extractCategory || normalizeUserCategory(p) === extractCategory)
+                        )
                         .map((p) => {
                           const timer = extractTimersMap[p.id];
                           return (
@@ -2529,11 +2834,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         onSaved={onRefreshData}
       />
 
+      <ExternalExtensionModal
+        profile={extendingProfile}
+        onClose={() => setExtendingProfile(null)}
+        onSaved={onRefreshData}
+      />
+
       <LearnerProfileDrawer
         profile={inspectedProfile}
         items={inspectedProfile ? learnerAssignmentsMap[inspectedProfile.id] || [] : []}
         monthlyTimer={inspectedProfile ? learnerTimersMap[inspectedProfile.id] : undefined}
         onClose={() => setInspectedProfileId(null)}
+        onExtendAccess={(prof) => setExtendingProfile(prof)}
       />
     </div>
   );

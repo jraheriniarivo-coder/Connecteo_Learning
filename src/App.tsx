@@ -33,6 +33,10 @@ import { SessionModal } from './components/SessionModal';
 import { NotificationPanel } from './components/NotificationPanel';
 import { CoursePlayerView } from './components/CoursePlayerView';
 import { APP_STRINGS, type AppLanguage } from './lib/i18n';
+import {
+  mergeProfileWithLocalExternalMeta,
+  normalizeUserCategory,
+} from './lib/externalAccess';
 
 export default function App() {
   const [user, setUser] = useState<UserSession | null>(() => {
@@ -124,7 +128,9 @@ export default function App() {
       }
 
       const loadedCourses: Course[] = (coursesRes.data as Course[] | null) || [];
-      const loadedProfiles: Profile[] = (profilesRes.data as Profile[] | null) || [];
+      const loadedProfiles: Profile[] = (
+        (profilesRes.data as Profile[] | null) || []
+      ).map((p) => mergeProfileWithLocalExternalMeta(p));
       const loadedProgress: ProgressRecord[] = (progressRes.data as ProgressRecord[] | null) || [];
 
       // Groupes
@@ -163,7 +169,7 @@ export default function App() {
       if (!currentProfile && !firstError) {
         const { profile: ensured } = await ensureUserProfile(activeUser);
         if (ensured) {
-          currentProfile = ensured as Profile;
+          currentProfile = mergeProfileWithLocalExternalMeta(ensured as Profile);
           if (!loadedProfiles.some((p) => p.id === currentProfile?.id)) {
             loadedProfiles.push(currentProfile);
           }
@@ -171,6 +177,39 @@ export default function App() {
       }
       setProfiles(loadedProfiles);
       setProgressList(loadedProgress);
+
+      if (currentProfile) {
+        setUser((prev) => {
+          if (!prev) return prev;
+          const nextUser: UserSession = {
+            ...prev,
+            user_type: currentProfile?.user_type ?? prev.user_type,
+            company_name: currentProfile?.company_name ?? prev.company_name ?? null,
+            access_start_date:
+              currentProfile?.access_start_date ?? prev.access_start_date ?? null,
+            access_end_date: currentProfile?.access_end_date ?? prev.access_end_date ?? null,
+            extension_days: currentProfile?.extension_days ?? prev.extension_days ?? 0,
+            extension_until: currentProfile?.extension_until ?? prev.extension_until ?? null,
+            extension_reason: currentProfile?.extension_reason ?? prev.extension_reason ?? null,
+          };
+          const same =
+            prev.user_type === nextUser.user_type &&
+            prev.company_name === nextUser.company_name &&
+            prev.access_start_date === nextUser.access_start_date &&
+            prev.access_end_date === nextUser.access_end_date &&
+            prev.extension_days === nextUser.extension_days &&
+            prev.extension_until === nextUser.extension_until &&
+            prev.extension_reason === nextUser.extension_reason;
+          if (!same) {
+            try {
+              sessionStorage.setItem('sessionUser', JSON.stringify(nextUser));
+            } catch {
+              // ignore
+            }
+          }
+          return same ? prev : nextUser;
+        });
+      }
 
       if (currentProfile) {
         const [myEnrollRes, myReqRes] = await Promise.all([
@@ -304,7 +343,47 @@ export default function App() {
   ): Promise<{ count: number; error?: string }> => {
     let importedCount = 0;
     for (const row of rows) {
-      const { error } = await saveUserProfileResilient(row);
+      const normalizedType = normalizeUserCategory({
+        user_type: (row.user_type || row.type || 'interne') as 'interne' | 'externe',
+        company_name: row.company_name || row.societe || row.entreprise || null,
+      });
+      const payload: Record<string, unknown> = {
+        full_name: (row.full_name || '').trim(),
+        username: (row.username || '').trim(),
+        matricule: (row.matricule || '').trim() || null,
+        bu: (row.bu || '').trim() || null,
+        fonction: (row.fonction || '').trim() || null,
+        role: (row.role || 'apprenant').trim().toLowerCase(),
+        user_type: normalizedType,
+        company_name:
+          normalizedType === 'externe'
+            ? (row.company_name || row.societe || row.entreprise || '').trim() || null
+            : null,
+        access_start_date:
+          normalizedType === 'externe'
+            ? (row.access_start_date || row.date_ouverture || '').trim() || null
+            : null,
+        access_end_date:
+          normalizedType === 'externe'
+            ? (row.access_end_date || row.date_cloture || '').trim() || null
+            : null,
+        extension_days:
+          normalizedType === 'externe' && row.extension_days
+            ? Math.max(0, Number(row.extension_days) || 0)
+            : 0,
+        extension_until:
+          normalizedType === 'externe'
+            ? (row.extension_until || '').trim() || null
+            : null,
+        extension_reason:
+          normalizedType === 'externe'
+            ? (row.extension_reason || '').trim() || null
+            : null,
+      };
+      if (row.password && row.password.trim()) {
+        payload.password = row.password.trim();
+      }
+      const { error } = await saveUserProfileResilient(payload);
       if (error) {
         return { count: importedCount, error };
       }

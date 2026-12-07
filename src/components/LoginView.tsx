@@ -1,17 +1,26 @@
 import React, { useState } from 'react';
-import type { UserRole, UserSession } from '../types';
+import type { UserCategory, UserRole, UserSession } from '../types';
 import { supabaseClient } from '../lib/supabase';
+import { mergeProfileWithLocalExternalMeta } from '../lib/externalAccess';
 
 interface LoginViewProps {
   onLogin: (user: UserSession) => void;
 }
 
 interface ProfileAuthRecord {
+  id?: string;
   username: string;
   full_name?: string;
   role?: string;
   matricule?: string | null;
   password?: string | null;
+  user_type?: UserCategory;
+  company_name?: string | null;
+  access_start_date?: string | null;
+  access_end_date?: string | null;
+  extension_days?: number | null;
+  extension_until?: string | null;
+  extension_reason?: string | null;
 }
 
 function normalizeUserRole(raw?: string | null): UserRole {
@@ -19,6 +28,38 @@ function normalizeUserRole(raw?: string | null): UserRole {
   if (r === 'admin') return 'admin';
   if (r === 'formateur') return 'formateur';
   return 'apprenant';
+}
+
+function buildUserSessionFromRecord(
+  record: ProfileAuthRecord,
+  resolvedRole: UserRole
+): UserSession {
+  const merged = mergeProfileWithLocalExternalMeta({
+    id: record.id,
+    username: record.username,
+    full_name: record.full_name,
+    role: record.role,
+    matricule: record.matricule ?? undefined,
+    user_type: record.user_type,
+    company_name: record.company_name ?? null,
+    access_start_date: record.access_start_date ?? null,
+    access_end_date: record.access_end_date ?? null,
+    extension_days: record.extension_days ?? 0,
+    extension_until: record.extension_until ?? null,
+    extension_reason: record.extension_reason ?? null,
+  });
+  return {
+    username: merged.username || record.username,
+    name: merged.full_name || merged.username || record.username,
+    role: resolvedRole,
+    user_type: merged.user_type,
+    company_name: merged.company_name ?? null,
+    access_start_date: merged.access_start_date ?? null,
+    access_end_date: merged.access_end_date ?? null,
+    extension_days: merged.extension_days ?? 0,
+    extension_until: merged.extension_until ?? null,
+    extension_reason: merged.extension_reason ?? null,
+  };
 }
 
 const FALLBACK_ACCOUNTS: Array<UserSession & { password: string }> = [
@@ -66,29 +107,41 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
               authData.user.email?.split('@')[0] ||
               u
           );
-          onLogin({ username: u, name: metaName, role: metaRole });
+          const { data: profMatch } = await supabaseClient
+            .from('profiles')
+            .select('*')
+            .eq('username', u)
+            .maybeSingle();
+
+          if (profMatch) {
+            onLogin(buildUserSessionFromRecord(profMatch as ProfileAuthRecord, metaRole));
+          } else {
+            onLogin(
+              buildUserSessionFromRecord(
+                { username: u, full_name: metaName, role: metaRole },
+                metaRole
+              )
+            );
+          }
           return;
         }
       }
 
-      // 2. Vérification dans la table Supabase `profiles` (avec ou sans colonne `password`)
+      // 2. Vérification dans la table Supabase `profiles` (avec ou sans colonne `password` / colonnes externes)
       let profileRecord: ProfileAuthRecord | null = null;
 
       const withPwd = await supabaseClient
         .from('profiles')
-        .select('username, full_name, role, matricule, password')
+        .select('*')
         .eq('username', u)
         .maybeSingle();
 
       if (!withPwd.error && withPwd.data) {
         profileRecord = withPwd.data as ProfileAuthRecord;
-      } else if (
-        withPwd.error &&
-        (withPwd.error.message.includes('password') || withPwd.error.code === '42703')
-      ) {
+      } else if (withPwd.error) {
         const withoutPwd = await supabaseClient
           .from('profiles')
-          .select('username, full_name, role, matricule')
+          .select('id, username, full_name, role, matricule')
           .eq('username', u)
           .maybeSingle();
         if (!withoutPwd.error && withoutPwd.data) {
@@ -101,11 +154,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
 
         if (typeof profileRecord.password === 'string' && profileRecord.password.length > 0) {
           if (profileRecord.password === p) {
-            onLogin({
-              username: profileRecord.username,
-              name: profileRecord.full_name || profileRecord.username,
-              role: resolvedRole,
-            });
+            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
             return;
           }
           setError('Identifiant ou mot de passe incorrect.');
@@ -117,11 +166,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
           const rawCreds = localStorage.getItem('connecteo_local_creds');
           const creds = rawCreds ? (JSON.parse(rawCreds) as Record<string, string>) : {};
           if (creds[u] && creds[u] === p) {
-            onLogin({
-              username: profileRecord.username,
-              name: profileRecord.full_name || profileRecord.username,
-              role: resolvedRole,
-            });
+            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
             return;
           }
         } catch {
@@ -134,11 +179,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
           profileRecord.matricule &&
           profileRecord.matricule === p
         ) {
-          onLogin({
-            username: profileRecord.username,
-            name: profileRecord.full_name || profileRecord.username,
-            role: resolvedRole,
-          });
+          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
           return;
         }
       }
@@ -152,6 +193,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
           username: localFound.username,
           name: profileRecord?.full_name || localFound.name,
           role: localFound.role,
+          user_type: profileRecord?.user_type,
+          company_name: profileRecord?.company_name ?? null,
+          access_start_date: profileRecord?.access_start_date ?? null,
+          access_end_date: profileRecord?.access_end_date ?? null,
+          extension_days: profileRecord?.extension_days ?? 0,
+          extension_until: profileRecord?.extension_until ?? null,
+          extension_reason: profileRecord?.extension_reason ?? null,
         });
         return;
       }
