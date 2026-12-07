@@ -61,6 +61,7 @@ export default function App() {
   });
 
   const [adminTab, setAdminTab] = useState<AdminTab>('global');
+  const [globalSegment, setGlobalSegment] = useState<'overview' | 'interne' | 'externe'>('overview');
   const [learnerTab, setLearnerTab] = useState<LearnerTab>('dashboard');
 
   const [courses, setCourses] = useState<Course[]>([]);
@@ -283,6 +284,7 @@ export default function App() {
         : 'learner'
     );
     setAdminTab('global');
+    setGlobalSegment('overview');
     setLearnerTab('dashboard');
   };
 
@@ -479,8 +481,17 @@ export default function App() {
         navItems={workspaceMode === 'admin' ? adminNav : learnerNav}
         activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
         onSelectNav={(id) => {
-          if (workspaceMode === 'admin') setAdminTab(id as AdminTab);
-          else setLearnerTab(id as LearnerTab);
+          if (workspaceMode === 'admin') {
+            setAdminTab(id as AdminTab);
+            if (id === 'global') setGlobalSegment('overview');
+          } else {
+            setLearnerTab(id as LearnerTab);
+          }
+        }}
+        globalSegment={globalSegment}
+        onSelectGlobalSegment={(segment) => {
+          setAdminTab('global');
+          setGlobalSegment(segment);
         }}
         workspaceMode={workspaceMode}
         onSwitchWorkspace={
@@ -503,6 +514,13 @@ export default function App() {
           user={user}
           navItems={workspaceMode === 'admin' ? adminNav : learnerNav}
           activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
+          activeSubLabel={
+            workspaceMode === 'admin' && adminTab === 'global' && globalSegment !== 'overview'
+              ? globalSegment === 'interne'
+                ? 'Interne'
+                : 'Externe'
+              : undefined
+          }
           workspaceMode={workspaceMode}
           onSwitchWorkspace={canManage ? handleSwitchWorkspace : undefined}
           pendingNotifCount={pendingRequests.length}
@@ -569,6 +587,8 @@ export default function App() {
         ) : workspaceMode === 'admin' ? (
           <AdminDashboard
             activeTab={adminTab}
+            globalSegment={globalSegment}
+            onChangeGlobalSegment={setGlobalSegment}
             userName={user.name}
             userRole={user.role}
             lang={lang}

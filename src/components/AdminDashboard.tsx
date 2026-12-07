@@ -60,6 +60,8 @@ export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats' | 'extr
 
 interface AdminDashboardProps {
   activeTab: AdminTab;
+  globalSegment?: 'overview' | 'interne' | 'externe';
+  onChangeGlobalSegment?: (segment: 'overview' | 'interne' | 'externe') => void;
   userName: string;
   userRole: UserRole;
   lang: AppLanguage;
@@ -98,6 +100,8 @@ const VISIBILITY_LABELS: Record<string, string> = {
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   activeTab,
+  globalSegment: controlledGlobalSegment,
+  onChangeGlobalSegment,
   userName,
   userRole,
   lang,
@@ -130,7 +134,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<number | null>(null);
 
   // Sous-rubrique Vue globale : Vue d'ensemble / Interne / Externe
-  const [globalSegment, setGlobalSegment] = useState<'overview' | 'interne' | 'externe'>('overview');
+  const [internalGlobalSegment, setInternalGlobalSegment] = useState<'overview' | 'interne' | 'externe'>('overview');
+  const globalSegment = controlledGlobalSegment ?? internalGlobalSegment;
+  const setGlobalSegment = (segment: 'overview' | 'interne' | 'externe') => {
+    setInternalGlobalSegment(segment);
+    onChangeGlobalSegment?.(segment);
+  };
 
   // User filters, modal & CSV import
   const [profileSearch, setProfileSearch] = useState('');

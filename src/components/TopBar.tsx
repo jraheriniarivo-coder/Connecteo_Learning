@@ -12,6 +12,7 @@ interface TopBarProps {
   user: UserSession;
   navItems: NavItem[];
   activeNav: string;
+  activeSubLabel?: string;
   workspaceMode: 'admin' | 'learner';
   onSwitchWorkspace?: (target?: 'admin' | 'learner') => void;
   pendingNotifCount?: number;
@@ -26,6 +27,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   user,
   navItems,
   activeNav,
+  activeSubLabel,
   workspaceMode,
   onSwitchWorkspace,
   pendingNotifCount = 0,
@@ -76,6 +78,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </span>
           <strong className="text-xs sm:text-[13px] font-bold text-[#4c626c] truncate">
             {activeLabel}
+            {activeSubLabel ? ` · ${activeSubLabel}` : ''}
           </strong>
         </nav>
       </div>

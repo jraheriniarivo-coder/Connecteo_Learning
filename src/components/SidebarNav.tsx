@@ -11,6 +11,8 @@ import {
   ArrowLeftRight,
   LogOut,
   X,
+  Building2,
+  UserCheck,
 } from 'lucide-react';
 import type { UserSession } from '../types';
 import type { NavItem } from './TopBar';
@@ -21,6 +23,8 @@ interface SidebarNavProps {
   navItems: NavItem[];
   activeNav: string;
   onSelectNav: (id: string) => void;
+  globalSegment?: 'overview' | 'interne' | 'externe';
+  onSelectGlobalSegment?: (segment: 'overview' | 'interne' | 'externe') => void;
   workspaceMode: 'admin' | 'learner';
   onSwitchWorkspace?: () => void;
   pendingNotifCount?: number;
@@ -48,6 +52,8 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   navItems,
   activeNav,
   onSelectNav,
+  globalSegment = 'overview',
+  onSelectGlobalSegment,
   workspaceMode,
   onSwitchWorkspace,
   pendingNotifCount = 0,
@@ -107,29 +113,83 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           </p>
           <nav className="grid gap-1" aria-label="Navigation principale">
             {navItems.map((item) => {
-              const active = activeNav === item.id;
+              const isGlobal = item.id === 'global';
+              const active = isGlobal
+                ? activeNav === 'global' && globalSegment === 'overview'
+                : activeNav === item.id;
               const Icon = NAV_ICONS[item.id] || LayoutGrid;
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    onSelectNav(item.id);
-                    onCloseMobile();
-                  }}
-                  className={`w-full px-3 py-2.5 rounded-[9px] text-[13px] font-semibold flex items-center gap-3 transition-colors cursor-pointer whitespace-nowrap ${
-                    active
-                      ? 'bg-[#e8f8f6] text-[#087c78]'
-                      : 'text-[#64767e] hover:bg-[#f5f9f9] hover:text-[#172b36]'
-                  }`}
-                >
-                  <Icon
-                    className={`w-[17px] h-[17px] shrink-0 ${
-                      active ? 'text-[#087c78]' : 'text-[#71818a]'
+                <div key={item.id} className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectNav(item.id);
+                      if (isGlobal) onSelectGlobalSegment?.('overview');
+                      onCloseMobile();
+                    }}
+                    className={`w-full px-3 py-2.5 rounded-[9px] text-[13px] font-semibold flex items-center gap-3 transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? 'bg-[#e8f8f6] text-[#087c78]'
+                        : activeNav === item.id
+                        ? 'bg-[#f4fbfa] text-[#087c78]'
+                        : 'text-[#64767e] hover:bg-[#f5f9f9] hover:text-[#172b36]'
                     }`}
-                  />
-                  <span className="truncate">{item.label}</span>
-                </button>
+                  >
+                    <Icon
+                      className={`w-[17px] h-[17px] shrink-0 ${
+                        activeNav === item.id ? 'text-[#087c78]' : 'text-[#71818a]'
+                      }`}
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+
+                  {isGlobal && workspaceMode === 'admin' && onSelectGlobalSegment && (
+                    <div className="pl-5 ml-3 border-l border-[#dce7e9] space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectGlobalSegment('interne');
+                          onCloseMobile();
+                        }}
+                        className={`w-full px-2.5 py-2 rounded-[8px] text-[12px] font-semibold flex items-center gap-2.5 transition-colors cursor-pointer whitespace-nowrap ${
+                          activeNav === 'global' && globalSegment === 'interne'
+                            ? 'bg-[#e8f8f6] text-[#087c78]'
+                            : 'text-[#64767e] hover:bg-[#f5f9f9] hover:text-[#172b36]'
+                        }`}
+                      >
+                        <UserCheck
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            activeNav === 'global' && globalSegment === 'interne'
+                              ? 'text-[#087c78]'
+                              : 'text-[#84959c]'
+                          }`}
+                        />
+                        <span className="truncate">Interne</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectGlobalSegment('externe');
+                          onCloseMobile();
+                        }}
+                        className={`w-full px-2.5 py-2 rounded-[8px] text-[12px] font-semibold flex items-center gap-2.5 transition-colors cursor-pointer whitespace-nowrap ${
+                          activeNav === 'global' && globalSegment === 'externe'
+                            ? 'bg-[#e8f8f6] text-[#087c78]'
+                            : 'text-[#64767e] hover:bg-[#f5f9f9] hover:text-[#172b36]'
+                        }`}
+                      >
+                        <Building2
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            activeNav === 'global' && globalSegment === 'externe'
+                              ? 'text-[#087c78]'
+                              : 'text-[#84959c]'
+                          }`}
+                        />
+                        <span className="truncate">Externe</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               );
             })}
           </nav>
