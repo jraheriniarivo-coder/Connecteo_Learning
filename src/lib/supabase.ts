@@ -1,5 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
-import type { Course } from '../types';
+import type { Course, UserCategory } from '../types';
+import {
+  mergeProfileWithLocalExternalMeta,
+  normalizeUserCategory,
+  saveLocalExternalProfileMeta,
+} from './externalAccess';
 
 const DEFAULT_SUPABASE_URL = 'https://ctnazdgyvxfcrhbbirtw.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_6h_1Y7rSY-rA2apOor-nGA_K5Kkiggt';
@@ -17,7 +22,16 @@ ALTER TABLE IF EXISTS public.enrollment_requests DISABLE ROW LEVEL SECURITY;
 
 -- Autorise la création directe de profils collaborateurs depuis l'administration
 ALTER TABLE IF EXISTS public.profiles DROP CONSTRAINT IF EXISTS profiles_id_fkey;
-ALTER TABLE IF EXISTS public.profiles ALTER COLUMN id SET DEFAULT gen_random_uuid();`;
+ALTER TABLE IF EXISTS public.profiles ALTER COLUMN id SET DEFAULT gen_random_uuid();
+
+-- Colonnes Interne / Externe, société participante, délai d'ouverture et extension congés
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS user_type text DEFAULT 'interne';
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS company_name text;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS access_start_date text;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS access_end_date text;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS extension_days integer DEFAULT 0;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS extension_until text;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS extension_reason text;`;
 
 function resolveSupabaseConfig(): {
   url: string;
@@ -145,7 +159,7 @@ export async function saveCourseResilient(
   }
   const workingPayload = { ...payload };
 
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 10; attempt++) {
     const query = editId
       ? supabaseClient
           .from('courses')
@@ -205,7 +219,23 @@ export async function saveUserProfileResilient(
 
   let triedAuthProvision = false;
 
-  for (let attempt = 0; attempt < 6; attempt++) {
+  const requestedExtMeta = {
+    user_type: normalizeUserCategory({
+      user_type: payload.user_type as UserCategory | undefined,
+      company_name: (payload.company_name as string | null | undefined) ?? null,
+    }),
+    company_name: (payload.company_name as string | null | undefined) ?? null,
+    access_start_date: (payload.access_start_date as string | null | undefined) ?? null,
+    access_end_date: (payload.access_end_date as string | null | undefined) ?? null,
+    extension_days:
+      payload.extension_days !== undefined && payload.extension_days !== null
+        ? Number(payload.extension_days) || 0
+        : 0,
+    extension_until: (payload.extension_until as string | null | undefined) ?? null,
+    extension_reason: (payload.extension_reason as string | null | undefined) ?? null,
+  };
+
+  for (let attempt = 0; attempt < 15; attempt++) {
     const query = editId
       ? supabaseClient
           .from('profiles')
@@ -221,8 +251,23 @@ export async function saveUserProfileResilient(
 
     const { data, error } = await query;
     if (!error) {
+      const saved = (data as { id: string; username: string; full_name?: string; role?: string } | null) ?? null;
+      if (
+        'user_type' in payload ||
+        'company_name' in payload ||
+        'access_start_date' in payload ||
+        'access_end_date' in payload ||
+        'extension_days' in payload ||
+        'extension_until' in payload ||
+        'extension_reason' in payload
+      ) {
+        saveLocalExternalProfileMeta(
+          [saved?.id, editId, String(workingPayload.id || ''), String(payload.username || '')],
+          requestedExtMeta
+        );
+      }
       return {
-        data: (data as { id: string; username: string; full_name?: string; role?: string } | null) ?? null,
+        data: saved,
         error: null,
       };
     }
@@ -265,8 +310,23 @@ export async function saveUserProfileResilient(
           .maybeSingle();
 
         if (!upErr) {
+          const saved = (upData as { id: string; username: string; full_name?: string; role?: string } | null) ?? null;
+          if (
+            'user_type' in payload ||
+            'company_name' in payload ||
+            'access_start_date' in payload ||
+            'access_end_date' in payload ||
+            'extension_days' in payload ||
+            'extension_until' in payload ||
+            'extension_reason' in payload
+          ) {
+            saveLocalExternalProfileMeta(
+              [saved?.id, String(workingPayload.id || ''), String(payload.username || '')],
+              requestedExtMeta
+            );
+          }
           return {
-            data: (upData as { id: string; username: string; full_name?: string; role?: string } | null) ?? null,
+            data: saved,
             error: null,
           };
         }
@@ -319,13 +379,15 @@ export async function ensureUserProfile(user: {
   for (const candidate of candidates) {
     const { data: existing, error: fetchErr } = await supabaseClient
       .from('profiles')
-      .select('id, username, full_name, role')
+      .select('*')
       .eq('username', candidate)
       .maybeSingle();
 
     if (existing) {
       return {
-        profile: existing as { id: string; username: string; full_name?: string; role?: string },
+        profile: mergeProfileWithLocalExternalMeta(
+          existing as { id: string; username: string; full_name?: string; role?: string }
+        ),
         error: null,
       };
     }
