@@ -1,10 +1,468 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { PlatformThemeId } from '../lib/platformThemes';
 
 interface ThemeOverlayProps {
   theme: PlatformThemeId;
   reducedMotion?: boolean;
 }
+
+export interface ViewportRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface FloatingSpotResult {
+  key: string;
+  left: number;
+  top: number;
+  flipHorizontal: boolean;
+}
+
+function rectsIntersect(a: ViewportRect, b: ViewportRect): boolean {
+  return !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+}
+
+/**
+ * Sélectionne une zone strictement vide (sans intersection avec les zones d'écriture
+ * ou contrôles visibles) différente de la position précédente si plusieurs existent.
+ */
+export function findEmptySpotFromRects(
+  obstacles: ViewportRect[],
+  boxWidth: number,
+  boxHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  previousKey: string | null = null,
+  pickSeed = 0
+): FloatingSpotResult | null {
+  const minX = 16;
+  const maxX = viewportWidth - boxWidth - 16;
+  const minY = 78; // Sous la barre de navigation haute (70px + ruban)
+  const maxY = viewportHeight - boxHeight - 20;
+
+  if (maxX <= minX || maxY <= minY) return null;
+
+  const spanX = maxX - minX;
+  const spanY = maxY - minY;
+  const xFractions = [0.02, 0.2, 0.4, 0.62, 0.82, 0.98];
+  const yFractions = [0.04, 0.25, 0.5, 0.74, 0.96];
+
+  const candidates: Array<FloatingSpotResult & { rect: ViewportRect }> = [];
+  const seenCoords = new Set<string>();
+
+  for (let yi = 0; yi < yFractions.length; yi++) {
+    for (let xi = 0; xi < xFractions.length; xi++) {
+      const left = Math.round(minX + spanX * xFractions[xi]);
+      const top = Math.round(minY + spanY * yFractions[yi]);
+      const key = `${xi}_${yi}`;
+      const coordKey = `${left}_${top}`;
+      if (seenCoords.has(coordKey)) continue;
+      seenCoords.add(coordKey);
+
+      const candidateRect: ViewportRect = {
+        left,
+        top,
+        right: left + boxWidth,
+        bottom: top + boxHeight,
+      };
+
+      const hasCollision = obstacles.some((obs) => rectsIntersect(candidateRect, obs));
+      if (!hasCollision) {
+        candidates.push({
+          key,
+          left,
+          top,
+          flipHorizontal: left + boxWidth / 2 > viewportWidth * 0.55,
+          rect: candidateRect,
+        });
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  const nonRepeating =
+    previousKey && candidates.length > 1
+      ? candidates.filter((c) => c.key !== previousKey)
+      : candidates;
+  const pool = nonRepeating.length > 0 ? nonRepeating : candidates;
+  const index = Math.abs(Math.floor(pickSeed)) % pool.length;
+  const chosen = pool[index];
+  return {
+    key: chosen.key,
+    left: chosen.left,
+    top: chosen.top,
+    flipHorizontal: chosen.flipHorizontal,
+  };
+}
+
+function collectTextAndControlObstacles(): ViewportRect[] {
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !document.body) {
+    return [];
+  }
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const obstacles: ViewportRect[] = [];
+
+  const isVisibleElement = (el: Element | null): boolean => {
+    let curr: Element | null = el;
+    while (curr && curr !== document.body) {
+      if (curr.hasAttribute('data-theme-overlay')) return false;
+      const style = window.getComputedStyle(curr);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        Number(style.opacity) === 0
+      ) {
+        return false;
+      }
+      curr = curr.parentElement;
+    }
+    return true;
+  };
+
+  // 1. Mesure précise de toutes les zones contenant de l'écriture (nœuds texte visibles)
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let textNode: Node | null = walker.nextNode();
+  while (textNode) {
+    const raw = textNode.nodeValue;
+    if (raw && raw.trim().length > 0) {
+      const parent = textNode.parentElement;
+      if (parent && isVisibleElement(parent)) {
+        const range = document.createRange();
+        range.selectNodeContents(textNode);
+        const rect = range.getBoundingClientRect();
+        if (
+          rect.width > 1 &&
+          rect.height > 1 &&
+          rect.right > 0 &&
+          rect.left < vw &&
+          rect.bottom > 0 &&
+          rect.top < vh
+        ) {
+          obstacles.push({
+            left: rect.left - 14,
+            top: rect.top - 12,
+            right: rect.right + 14,
+            bottom: rect.bottom + 12,
+          });
+        }
+      }
+    }
+    textNode = walker.nextNode();
+  }
+
+  // 2. Contrôles interactifs & visuels (boutons, champs, logos, graphiques, tableaux)
+  const controls = document.body.querySelectorAll(
+    'button, a, input, select, textarea, img, canvas, video, svg'
+  );
+  controls.forEach((el) => {
+    if (el.closest('[data-theme-overlay]')) return;
+    const rect = el.getBoundingClientRect();
+    if (
+      rect.width <= 1 ||
+      rect.height <= 1 ||
+      rect.right <= 0 ||
+      rect.left >= vw ||
+      rect.bottom <= 0 ||
+      rect.top >= vh
+    ) {
+      return;
+    }
+    if (!isVisibleElement(el)) return;
+    obstacles.push({
+      left: rect.left - 10,
+      top: rect.top - 10,
+      right: rect.right + 10,
+      bottom: rect.bottom + 10,
+    });
+  });
+
+  return obstacles;
+}
+
+function scanEmptyViewportSpot(
+  boxWidth: number,
+  boxHeight: number,
+  previousKey: string | null,
+  seed: number
+): FloatingSpotResult | null {
+  if (typeof window === 'undefined') return null;
+  const obstacles = collectTextAndControlObstacles();
+  return findEmptySpotFromRects(
+    obstacles,
+    boxWidth,
+    boxHeight,
+    window.innerWidth,
+    window.innerHeight,
+    previousKey,
+    seed
+  );
+}
+
+export const NewYearGreetingBadge: React.FC = () => (
+  <div className="relative w-[224px] sm:w-[252px] h-[112px] sm:h-[124px] flex items-center justify-center select-none">
+    {/* Feux d'artifice animés entourant l'écrit */}
+    <svg
+      viewBox="0 0 60 60"
+      className="absolute -top-1 -left-1 w-14 h-14 theme-anim-firework-ring"
+    >
+      <g stroke="#d4a017" strokeWidth="2.4" strokeLinecap="round">
+        <path d="M30 8v11M30 41v11M8 30h11M41 30h11M14 14l8 8M38 38l8 8M46 14l-8 8M22 38l-8 8" />
+      </g>
+      <circle cx="30" cy="30" r="4" fill="#ffe082" />
+      <circle cx="30" cy="8" r="2.5" fill="#ff6b6b" />
+      <circle cx="52" cy="30" r="2.5" fill="#4dd0e1" />
+    </svg>
+
+    <svg
+      viewBox="0 0 60 60"
+      className="absolute -top-2 -right-1 w-14 h-14 theme-anim-firework-ring"
+      style={{ animationDelay: '0.45s' }}
+    >
+      <g stroke="#00afa9" strokeWidth="2.4" strokeLinecap="round">
+        <path d="M30 8v11M30 41v11M8 30h11M41 30h11M14 14l8 8M38 38l8 8M46 14l-8 8M22 38l-8 8" />
+      </g>
+      <circle cx="30" cy="30" r="4" fill="#4dd0e1" />
+      <circle cx="14" cy="14" r="2.6" fill="#ffd15c" />
+      <circle cx="46" cy="46" r="2.6" fill="#ff8a65" />
+    </svg>
+
+    <svg
+      viewBox="0 0 60 60"
+      className="absolute -bottom-2 left-1 w-12 h-12 theme-anim-firework-ring"
+      style={{ animationDelay: '0.9s' }}
+    >
+      <g stroke="#ffa900" strokeWidth="2.3" strokeLinecap="round">
+        <path d="M30 10v10M30 40v10M10 30h10M40 30h10M16 16l7 7M37 37l7 7M44 16l-7 7M23 37l-7 7" />
+      </g>
+      <circle cx="30" cy="30" r="3.5" fill="#fff3b0" />
+    </svg>
+
+    <svg
+      viewBox="0 0 60 60"
+      className="absolute -bottom-1 right-1 w-12 h-12 theme-anim-firework-ring"
+      style={{ animationDelay: '1.25s' }}
+    >
+      <g stroke="#ff6b6b" strokeWidth="2.3" strokeLinecap="round">
+        <path d="M30 10v10M30 40v10M10 30h10M40 30h10M16 16l7 7M37 37l7 7M44 16l-7 7M23 37l-7 7" />
+      </g>
+      <circle cx="30" cy="30" r="3.5" fill="#ffd15c" />
+    </svg>
+
+    {/* Étincelles scintillantes */}
+    <span className="absolute top-2 left-1/2 w-2 h-2 rounded-full bg-[#ffd15c] theme-anim-twinkle" />
+    <span
+      className="absolute bottom-2 left-1/3 w-1.5 h-1.5 rounded-full bg-[#4dd0e1] theme-anim-twinkle"
+      style={{ animationDelay: '0.6s' }}
+    />
+
+    {/* Encart principal lisible */}
+    <div className="relative z-10 px-4 py-2.5 rounded-2xl border border-[#d4a017]/70 bg-gradient-to-br from-[#082430]/95 via-[#095363]/95 to-[#0b3342]/95 shadow-xl text-center">
+      <div className="text-[11px] sm:text-xs font-bold tracking-wide text-[#fdf6dc] uppercase">
+        Bonne année
+      </div>
+      <div className="text-xl sm:text-2xl font-extrabold leading-tight tracking-tight text-[#ffd15c] drop-shadow-sm tabular-nums">
+        2027
+      </div>
+    </div>
+  </div>
+);
+
+export const SantaGreetingBubble: React.FC<{ flipHorizontal?: boolean }> = ({
+  flipHorizontal = false,
+}) => (
+  <div
+    className={`relative w-[196px] sm:w-[216px] h-[106px] sm:h-[114px] flex items-end gap-1.5 select-none ${
+      flipHorizontal ? 'flex-row-reverse' : 'flex-row'
+    }`}
+  >
+    {/* Petit Père Noël qui fait coucou */}
+    <svg
+      viewBox="0 0 88 98"
+      className="w-16 h-[74px] sm:w-[70px] sm:h-[82px] shrink-0 theme-anim-sway drop-shadow-md"
+    >
+      {/* Bottes */}
+      <rect x="26" y="83" width="13" height="8" rx="3" fill="#172b36" />
+      <rect x="47" y="83" width="13" height="8" rx="3" fill="#172b36" />
+      {/* Manteau rouge & bordure blanche */}
+      <path d="M22 48 C22 40, 64 40, 64 48 L67 82 L20 82 Z" fill="#d62828" />
+      <rect x="20" y="77" width="47" height="7" rx="3.5" fill="#ffffff" />
+      {/* Ceinture & boucle dorée */}
+      <rect x="22" y="61" width="43" height="6" fill="#172b36" />
+      <rect x="38" y="59.5" width="11" height="9" rx="2" fill="#d4af37" />
+      <rect x="40.5" y="62" width="6" height="4" rx="1" fill="#172b36" />
+      {/* Bras levé qui dit bonjour */}
+      <path d="M58 50 L74 34" stroke="#d62828" strokeWidth="9" strokeLinecap="round" />
+      <circle cx="75" cy="33" r="5" fill="#ffffff" />
+      {/* Autre bras avec petit cadeau */}
+      <path d="M26 52 L14 62" stroke="#d62828" strokeWidth="8.5" strokeLinecap="round" />
+      <rect x="5" y="59" width="14" height="14" rx="2.5" fill="#0b8a77" />
+      <line x1="12" y1="59" x2="12" y2="73" stroke="#d4af37" strokeWidth="2.5" />
+      {/* Visage */}
+      <circle cx="43" cy="30" r="13" fill="#ffd7ba" />
+      {/* Yeux & joues */}
+      <circle cx="38.5" cy="27.5" r="1.7" fill="#172b36" />
+      <circle cx="47.5" cy="27.5" r="1.7" fill="#172b36" />
+      <circle cx="35" cy="31" r="2.4" fill="#f58a8a" opacity="0.65" />
+      <circle cx="51" cy="31" r="2.4" fill="#f58a8a" opacity="0.65" />
+      {/* Barbe blanche touffue */}
+      <path
+        d="M29 31 C28 45, 36 53, 43 53 C50 53, 58 45, 57 31 C52 35, 34 35, 29 31 Z"
+        fill="#ffffff"
+      />
+      <ellipse cx="43" cy="33" rx="7" ry="3.2" fill="#ffffff" />
+      {/* Bonnet rouge & pompon */}
+      <path d="M28 24 C30 8, 54 6, 62 18 L57 24 Z" fill="#d62828" />
+      <rect x="27" y="21" width="32" height="6.5" rx="3.2" fill="#ffffff" />
+      <circle cx="64" cy="18" r="4.5" fill="#ffffff" />
+    </svg>
+
+    {/* Bulle de conversation "Joyeux Noël" */}
+    <div className="relative self-start mt-1 bg-white dark:bg-[#16272f] border-2 border-[#d62828] rounded-2xl px-3 py-2 shadow-lg theme-anim-bubble-pop">
+      <div className="flex items-center gap-1.5 whitespace-nowrap">
+        <span className="text-[12px] sm:text-[13px] font-extrabold text-[#b81d24] dark:text-[#ffb4b8]">
+          Joyeux Noël !
+        </span>
+        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5 text-[#d4af37] shrink-0">
+          <path
+            d="M8 1l2 4.5 4.8.6-3.5 3.4.9 4.8L8 12l-4.2 2.3.9-4.8L1.2 6.1 6 5.5z"
+            fill="currentColor"
+          />
+        </svg>
+      </div>
+      {/* Pointe de la bulle dirigée vers le Père Noël */}
+      <span
+        className={`absolute -bottom-2 w-3.5 h-3.5 bg-white dark:bg-[#16272f] border-b-2 border-[#d62828] rotate-45 ${
+          flipHorizontal
+            ? 'right-4 border-r-2'
+            : 'left-4 border-r-2'
+        }`}
+      />
+    </div>
+  </div>
+);
+
+const EmptyZoneFloatingSpot: React.FC<{
+  kind: 'noel' | 'nouvel_an';
+  reducedMotion: boolean;
+}> = ({ kind, reducedMotion }) => {
+  const [spot, setSpot] = useState<FloatingSpotResult | null>(null);
+  const [visible, setVisible] = useState(false);
+  const lastKeyRef = useRef<string | null>(null);
+  const seedRef = useRef<number>(Math.floor(Math.random() * 12));
+
+  useEffect(() => {
+    if (reducedMotion || typeof window === 'undefined') {
+      setSpot(null);
+      setVisible(false);
+      return;
+    }
+
+    let cancelled = false;
+    let showTimer = 0;
+    let swapTimer = 0;
+    let hideTimer = 0;
+    let resizeTimer = 0;
+
+    const getBoxSize = () => {
+      const mobile = window.innerWidth < 640;
+      if (kind === 'nouvel_an') {
+        return mobile ? { w: 224, h: 112 } : { w: 252, h: 124 };
+      }
+      return mobile ? { w: 196, h: 106 } : { w: 216, h: 114 };
+    };
+
+    const runCycle = () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'hidden') {
+        swapTimer = window.setTimeout(runCycle, 2000);
+        return;
+      }
+
+      const { w, h } = getBoxSize();
+      seedRef.current += 1;
+      const nextSpot = scanEmptyViewportSpot(w, h, lastKeyRef.current, seedRef.current);
+
+      if (!nextSpot) {
+        // Aucune zone sans écriture disponible à cet instant -> on reste discret et on réessaie plus tard
+        setVisible(false);
+        setSpot(null);
+        swapTimer = window.setTimeout(runCycle, 2400);
+        return;
+      }
+
+      lastKeyRef.current = nextSpot.key;
+      setSpot(nextSpot);
+      setVisible(false);
+
+      showTimer = window.setTimeout(() => {
+        if (!cancelled) setVisible(true);
+      }, 60);
+
+      hideTimer = window.setTimeout(() => {
+        if (!cancelled) setVisible(false);
+      }, 3900);
+
+      swapTimer = window.setTimeout(runCycle, 4650);
+    };
+
+    const initialTimer = window.setTimeout(runCycle, 450);
+
+    const handleRelocateOnLayoutChange = () => {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        const { w, h } = getBoxSize();
+        const refreshed = scanEmptyViewportSpot(w, h, lastKeyRef.current, seedRef.current + 1);
+        if (!refreshed) {
+          setVisible(false);
+          setSpot(null);
+        } else {
+          lastKeyRef.current = refreshed.key;
+          setSpot(refreshed);
+        }
+      }, 280);
+    };
+
+    window.addEventListener('resize', handleRelocateOnLayoutChange);
+    window.addEventListener('scroll', handleRelocateOnLayoutChange, { passive: true });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearTimeout(showTimer);
+      window.clearTimeout(hideTimer);
+      window.clearTimeout(swapTimer);
+      window.clearTimeout(resizeTimer);
+      window.removeEventListener('resize', handleRelocateOnLayoutChange);
+      window.removeEventListener('scroll', handleRelocateOnLayoutChange);
+    };
+  }, [kind, reducedMotion]);
+
+  if (!spot) return null;
+
+  return (
+    <div
+      className="fixed z-[26] pointer-events-none transition-[opacity,transform] duration-500 ease-out"
+      style={{
+        left: `${spot.left}px`,
+        top: `${spot.top}px`,
+        opacity: visible ? 1 : 0,
+        transform: visible ? 'scale(1) translate3d(0,0,0)' : 'scale(0.84) translate3d(0,8px,0)',
+      }}
+    >
+      {kind === 'nouvel_an' ? (
+        <NewYearGreetingBadge />
+      ) : (
+        <SantaGreetingBubble flipHorizontal={spot.flipHorizontal} />
+      )}
+    </div>
+  );
+};
 
 interface ThemeEmblemProps {
   theme: PlatformThemeId;
@@ -342,6 +800,9 @@ export const ThemeOverlay: React.FC<ThemeOverlayProps> = ({
             </div>
           ))}
 
+          {/* Petit Père Noël qui apparaît, dit "Joyeux Noël !" en bulle puis change de place vide */}
+          <EmptyZoneFloatingSpot kind="noel" reducedMotion={reducedMotion} />
+
           {/* Grand sapin illuminé coin bas droite */}
           <svg
             viewBox="0 0 130 130"
@@ -399,6 +860,9 @@ export const ThemeOverlay: React.FC<ThemeOverlayProps> = ({
             <circle cx="112" cy="26" r="6" fill="#00afa9" />
             <circle cx="26" cy="100" r="5" fill="#096475" />
           </svg>
+
+          {/* "Bonne année 2027" + feux d'artifice uniquement sur zones vides sans écriture */}
+          <EmptyZoneFloatingSpot kind="nouvel_an" reducedMotion={reducedMotion} />
 
           {/* Confettis & rubans dorés denses */}
           {FALL_SLOTS.map((slot, idx) => (
