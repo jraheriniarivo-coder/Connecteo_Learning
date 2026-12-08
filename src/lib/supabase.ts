@@ -242,6 +242,23 @@ export function isSupabasePermissionError(message?: string | null): boolean {
   );
 }
 
+const missingCourseColumnsCache = new Set<string>();
+const missingProfileColumnsCache = new Set<string>();
+
+export function extractMissingColumnName(message?: string | null): string | null {
+  if (!message) return null;
+  const matchPgrst = message.match(/Could not find the '([^']+)' column/i);
+  if (matchPgrst?.[1]) return matchPgrst[1];
+
+  const matchQualified = message.match(/column\s+"?[a-zA-Z0-9_]+"?\."?([a-zA-Z0-9_]+)"?/i);
+  if (matchQualified?.[1]) return matchQualified[1];
+
+  const matchSimple = message.match(/column\s+"?([a-zA-Z0-9_]+)"?/i);
+  if (matchSimple?.[1]) return matchSimple[1];
+
+  return null;
+}
+
 export function formatSupabaseError(message?: string | null): string {
   if (!message) return 'Erreur inconnue Supabase.';
   if (isSupabasePermissionError(message)) {
@@ -329,11 +346,10 @@ export async function saveCourseResilient(
 
     // Détecte une colonne manquante dans le schéma Supabase (PGRST204 ou 42703)
     const msg = error.message || '';
-    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
-    const matchPg = msg.match(/column "([^"]+)" of relation/i);
-    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    const missingCol = extractMissingColumnName(msg);
 
     if (missingCol && missingCol in workingPayload) {
+      missingCourseColumnsCache.add(missingCol);
       delete workingPayload[missingCol];
       continue;
     }
@@ -529,10 +545,9 @@ export async function saveUserProfileResilient(
         }
         // Si une colonne manque (ex: password), on laisse la boucle suivante la retirer
         const retryMsg = upErr.message || '';
-        const matchP = retryMsg.match(/Could not find the '([^']+)' column/i);
-        const matchPg = retryMsg.match(/column "([^"]+)" of relation/i);
-        const missing = matchP?.[1] || matchPg?.[1];
+        const missing = extractMissingColumnName(retryMsg);
         if (missing && missing in workingPayload) {
+          missingProfileColumnsCache.add(missing);
           if (!missingColumns.includes(missing)) missingColumns.push(missing);
           delete workingPayload[missing];
           continue;
@@ -543,10 +558,9 @@ export async function saveUserProfileResilient(
       return { data: null, error: formatSupabaseError(msg) };
     }
 
-    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
-    const matchPg = msg.match(/column "([^"]+)" of relation/i);
-    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    const missingCol = extractMissingColumnName(msg);
     if (missingCol && missingCol in workingPayload) {
+      missingProfileColumnsCache.add(missingCol);
       if (!missingColumns.includes(missingCol)) missingColumns.push(missingCol);
       delete workingPayload[missingCol];
       continue;
@@ -656,9 +670,7 @@ export async function saveEnrollmentRequestResilient(
     }
 
     const msg = error.message || '';
-    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
-    const matchPg = msg.match(/column "([^"]+)" of relation/i);
-    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    const missingCol = extractMissingColumnName(msg);
 
     if (missingCol && missingCol in workingPayload) {
       delete workingPayload[missingCol];
@@ -702,9 +714,7 @@ export async function updateEnrollmentRequestResilient(
     }
 
     const msg = error.message || '';
-    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
-    const matchPg = msg.match(/column "([^"]+)" of relation/i);
-    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    const missingCol = extractMissingColumnName(msg);
     if (missingCol && missingCol in workingPayload) {
       delete workingPayload[missingCol];
       continue;
@@ -804,9 +814,7 @@ export async function saveCourseProgressResilient(
 
       if (!opErr) return { error: null };
       const msg = opErr.message || '';
-      const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
-      const matchPg = msg.match(/column "([^"]+)" of relation/i);
-      const missingCol = matchPgrst?.[1] || matchPg?.[1];
+      const missingCol = extractMissingColumnName(msg);
       if (missingCol && missingCol in working) {
         delete working[missingCol];
         continue;
@@ -986,8 +994,8 @@ export async function fetchCoursesLightweight(): Promise<{
     return { data: null, error: { message: SUPABASE_CONFIG_ERROR } };
   }
 
-  let cols = [...COURSE_LIGHT_COLUMNS];
-  for (let attempt = 0; attempt < 10; attempt++) {
+  let cols = COURSE_LIGHT_COLUMNS.filter((c) => !missingCourseColumnsCache.has(c));
+  for (let attempt = 0; attempt < 12; attempt++) {
     const { data, error } = await supabaseClient
       .from('courses')
       .select(cols.join(','))
@@ -997,19 +1005,18 @@ export async function fetchCoursesLightweight(): Promise<{
       return { data: (data as unknown as Course[] | null) || [], error: null };
     }
     const msg = error.message || '';
-    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
-    const matchPg = msg.match(/column "?([a-zA-Z0-9_]+)"?/i);
-    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    const missingCol = extractMissingColumnName(msg);
     if (missingCol && cols.includes(missingCol)) {
+      missingCourseColumnsCache.add(missingCol);
       cols = cols.filter((c) => c !== missingCol);
       continue;
     }
     // Fallback ultime si colonne inconnue non identifiable
     if (attempt === 0) {
-      return await supabaseClient
+      return (await supabaseClient
         .from('courses')
         .select('id, title, description, theme, niveau, duree, color, type')
-        .order('id', { ascending: true }) as unknown as {
+        .order('id', { ascending: true })) as unknown as {
         data: Course[] | null;
         error: { message: string } | null;
       };
@@ -1030,8 +1037,8 @@ export async function fetchProfilesLightweight(): Promise<{
     return { data: null, error: { message: SUPABASE_CONFIG_ERROR } };
   }
 
-  let cols = [...PROFILE_LIGHT_COLUMNS];
-  for (let attempt = 0; attempt < 14; attempt++) {
+  let cols = PROFILE_LIGHT_COLUMNS.filter((c) => !missingProfileColumnsCache.has(c));
+  for (let attempt = 0; attempt < 16; attempt++) {
     const { data, error } = await supabaseClient
       .from('profiles')
       .select(cols.join(','))
@@ -1044,12 +1051,20 @@ export async function fetchProfilesLightweight(): Promise<{
       };
     }
     const msg = error.message || '';
-    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
-    const matchPg = msg.match(/column "?([a-zA-Z0-9_]+)"?/i);
-    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    const missingCol = extractMissingColumnName(msg);
     if (missingCol && cols.includes(missingCol)) {
+      missingProfileColumnsCache.add(missingCol);
       cols = cols.filter((c) => c !== missingCol);
       continue;
+    }
+    if (attempt === 0) {
+      return (await supabaseClient
+        .from('profiles')
+        .select('id, username, full_name, role, bu, fonction, matricule')
+        .order('full_name', { ascending: true })) as unknown as {
+        data: Record<string, unknown>[] | null;
+        error: { message: string } | null;
+      };
     }
     return { data: null, error: { message: msg } };
   }
