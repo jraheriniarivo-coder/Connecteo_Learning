@@ -18,8 +18,10 @@ import {
   Timer,
   CheckCircle2,
   BarChart3,
+  Mail,
+  UserCheck,
 } from 'lucide-react';
-import type { Course, ProgressRecord, UserSession } from '../types';
+import type { Course, Profile, ProgressRecord, UserSession } from '../types';
 import { downloadCourseCertificatePng } from '../lib/certificate';
 import { ActivityChart } from './ActivityChart';
 import { APP_STRINGS, parseDurationHours, type AppLanguage } from '../lib/i18n';
@@ -33,6 +35,8 @@ import {
   formatShortDateFr,
 } from '../lib/externalAccess';
 import { formatDurationSeconds } from '../lib/platformTimeTracker';
+import { getAvailableThemes } from '../lib/customThemes';
+import { normalizeCourseNotificationSettings, resolveManagerLabel } from '../lib/managerWorkflow';
 
 export type LearnerTab = 'dashboard' | 'catalogue' | 'mes-formations';
 
@@ -41,6 +45,7 @@ interface LearnerViewProps {
   lang: AppLanguage;
   user: UserSession;
   courses: Course[];
+  profiles?: Profile[];
   userEnrollments: number[];
   userPendingRequests: number[];
   learnerProgress: ProgressRecord[];
@@ -48,17 +53,16 @@ interface LearnerViewProps {
   todayTimeSeconds?: number;
   onNavigateTab: (tab: LearnerTab) => void;
   onLaunchCourse: (course: Course) => void;
-  onRequestEnrollment: (courseId: number, reason: string) => Promise<{ error?: string }>;
+  onRequestEnrollment: (
+    courseId: number,
+    reason: string
+  ) => Promise<{
+    error?: string;
+    mailtoHref?: string;
+    channels?: string[];
+    managerName?: string | null;
+  }>;
 }
-
-const THEMES = [
-  'Toutes',
-  'Management',
-  'Communication',
-  'Commerciale',
-  'Relation client',
-  'Soft skills',
-];
 
 const COURSE_ART_STYLES = [
   'bg-gradient-to-br from-[#d8f5ef] to-[#8adbd0] text-[#087d78]',
@@ -71,6 +75,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   lang,
   user,
   courses,
+  profiles = [],
   userEnrollments,
   userPendingRequests,
   learnerProgress,
@@ -93,6 +98,11 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   const [requestReason, setRequestReason] = useState('');
   const [requestSubmitting, setRequestSubmitting] = useState(false);
   const [requestMsg, setRequestMsg] = useState('');
+  const [requestSuccessInfo, setRequestSuccessInfo] = useState<{
+    mailtoHref?: string;
+    channels: string[];
+    managerName?: string | null;
+  } | null>(null);
 
   // Live countdown to end of month for the 3h/month goal timer
   const [countdown, setCountdown] = useState(() => getEndOfMonthCountdown());
@@ -230,14 +240,32 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     });
   }, [myCourses, learnerProgress, publishedCourses]);
 
+  const availableThemesList = useMemo(
+    () => getAvailableThemes(publishedCourses),
+    [publishedCourses]
+  );
+
+  const catalogueThemes = useMemo(
+    () => ['Toutes', ...availableThemesList],
+    [availableThemesList]
+  );
+
+  const assignedManagerLabel = useMemo(() => {
+    const label = resolveManagerLabel(
+      { manager_id: user.manager_id, manager_username: user.manager_username },
+      profiles
+    );
+    return label || '';
+  }, [user.manager_id, user.manager_username, profiles]);
+
   const themeStats = useMemo(() => {
-    return THEMES.filter((th) => th !== 'Toutes').map((theme) => {
+    return availableThemesList.map((theme) => {
       const tc = myCourses.filter((c) => c.theme === theme);
       const done = tc.filter((c) => c.progress === 100).length;
       const pct = tc.length > 0 ? Math.round((done / tc.length) * 100) : 0;
       return { theme, total: tc.length, done, pct };
     });
-  }, [myCourses]);
+  }, [myCourses, availableThemesList]);
 
   // Badges & Gamification calculés sur les données réelles
   const badges = useMemo(() => {
@@ -308,11 +336,11 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   // Catalogue filtered
   const themeCounts = useMemo(() => {
     const counts: Record<string, number> = { Toutes: visibleCataloguePool.length };
-    THEMES.filter((th) => th !== 'Toutes').forEach((th) => {
+    availableThemesList.forEach((th) => {
       counts[th] = visibleCataloguePool.filter((c) => c.theme === th).length;
     });
     return counts;
-  }, [visibleCataloguePool]);
+  }, [visibleCataloguePool, availableThemesList]);
 
   const catalogueCourses = useMemo(() => {
     const q = catalogueSearch.trim().toLowerCase();
@@ -365,7 +393,17 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
       setRequestMsg(`Erreur : ${res.error}`);
       return;
     }
+    if (res.mailtoHref) {
+      setRequestSuccessInfo({
+        mailtoHref: res.mailtoHref,
+        channels: res.channels || ['Plateforme', 'E-mail'],
+        managerName: res.managerName || assignedManagerLabel || null,
+      });
+      setRequestReason('');
+      return;
+    }
     setRequestCourse(null);
+    setRequestSuccessInfo(null);
     setRequestReason('');
   };
 
@@ -1051,7 +1089,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
               Thématiques
             </h3>
             <ul className="flex flex-wrap lg:flex-col gap-1.5">
-              {THEMES.map((th) => {
+              {catalogueThemes.map((th) => {
                 const active = currentTheme === th;
                 const count = themeCounts[th] ?? 0;
                 return (
@@ -1228,6 +1266,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                             setRequestCourse(selectedCourse);
                             setRequestReason('');
                             setRequestMsg('');
+                            setRequestSuccessInfo(null);
                           }}
                           className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                         >
@@ -1515,7 +1554,10 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
               </h3>
               <button
                 type="button"
-                onClick={() => setRequestCourse(null)}
+                onClick={() => {
+                  setRequestCourse(null);
+                  setRequestSuccessInfo(null);
+                }}
                 className="h-8 w-8 rounded-lg border border-[#e5ecee] bg-white flex items-center justify-center cursor-pointer"
               >
                 <X className="w-4 h-4" />
@@ -1529,39 +1571,113 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                 </p>
               </div>
 
-              {requestMsg && (
-                <p className="text-xs font-semibold text-[#c0392b]">{requestMsg}</p>
-              )}
+              {requestSuccessInfo ? (
+                <div className="p-4 rounded-xl border border-[#bce5d0] bg-[#e7f7ef] space-y-3 text-xs text-[#1d5e43]">
+                  <p className="font-bold text-sm">
+                    Demande enregistrée et notification déclenchée
+                  </p>
+                  <p>
+                    Circuit actif :{' '}
+                    {requestSuccessInfo.managerName
+                      ? `Manager (${requestSuccessInfo.managerName}) → Formateur`
+                      : 'Validation Formateur'}
+                    {' · '}Canaux : {requestSuccessInfo.channels.join(', ')}.
+                  </p>
+                  {requestSuccessInfo.mailtoHref && (
+                    <a
+                      href={requestSuccessInfo.mailtoHref}
+                      className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-[#087c78] hover:bg-[#065f5c] text-white font-bold"
+                    >
+                      <Mail className="w-4 h-4" />
+                      <span>Envoyer l&apos;e-mail de notification maintenant</span>
+                    </a>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {(() => {
+                    const settings = normalizeCourseNotificationSettings(
+                      requestCourse.notification_settings
+                    );
+                    return (
+                      <div className="p-3 rounded-xl border border-[#cce1e1] bg-[#f7fbfb] text-[11px] text-[#46575c] space-y-1">
+                        <p className="font-bold text-[#096475] inline-flex items-center gap-1.5">
+                          <UserCheck className="w-3.5 h-3.5" />
+                          <span>
+                            {settings.requireManagerValidation && assignedManagerLabel
+                              ? `Validation en 2 étapes : Manager direct (${assignedManagerLabel}) puis Formateur`
+                              : settings.requireManagerValidation
+                              ? 'Validation Manager & Formateur'
+                              : 'Validation Formateur'}
+                          </span>
+                        </p>
+                        <p>
+                          Notifications activées :{' '}
+                          {[
+                            settings.notifyInApp ? 'Plateforme' : '',
+                            settings.notifyByEmail ? 'E-mail' : '',
+                            settings.notifyByWebhook && settings.webhookUrl ? 'Webhook' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || 'Plateforme'}
+                        </p>
+                      </div>
+                    );
+                  })()}
 
-              <div>
-                <label className="block text-xs font-bold text-[#172b36] mb-1.5">
-                  Motif de la demande *
-                </label>
-                <textarea
-                  rows={4}
-                  value={requestReason}
-                  onChange={(e) => setRequestReason(e.target.value)}
-                  placeholder="Expliquez brièvement votre besoin de formation..."
-                  className="w-full p-3 rounded-lg border border-[#e5ecee] text-sm focus:outline-none focus:border-[#00afa9]"
-                />
-              </div>
+                  {requestMsg && (
+                    <p className="text-xs font-semibold text-[#c0392b]">{requestMsg}</p>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-bold text-[#172b36] mb-1.5">
+                      Motif de la demande *
+                    </label>
+                    <textarea
+                      rows={4}
+                      value={requestReason}
+                      onChange={(e) => setRequestReason(e.target.value)}
+                      placeholder="Expliquez brièvement votre besoin de formation..."
+                      className="w-full p-3 rounded-lg border border-[#e5ecee] text-sm focus:outline-none focus:border-[#00afa9]"
+                    />
+                  </div>
+                </>
+              )}
             </div>
             <div className="px-6 py-4 border-t border-[#e5ecee] bg-[#f6f9fa] flex justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => setRequestCourse(null)}
-                className="h-9 px-4 rounded-lg border border-[#e5ecee] bg-white text-xs font-bold text-[#46575c] cursor-pointer"
-              >
-                Annuler
-              </button>
-              <button
-                type="button"
-                disabled={requestSubmitting}
-                onClick={handleSendRequest}
-                className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold cursor-pointer"
-              >
-                {requestSubmitting ? 'Envoi...' : 'Envoyer la demande'}
-              </button>
+              {requestSuccessInfo ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRequestCourse(null);
+                    setRequestSuccessInfo(null);
+                  }}
+                  className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold cursor-pointer"
+                >
+                  Fermer
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRequestCourse(null);
+                      setRequestSuccessInfo(null);
+                    }}
+                    className="h-9 px-4 rounded-lg border border-[#e5ecee] bg-white text-xs font-bold text-[#46575c] cursor-pointer"
+                  >
+                    Annuler
+                  </button>
+                  <button
+                    type="button"
+                    disabled={requestSubmitting}
+                    onClick={handleSendRequest}
+                    className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold cursor-pointer"
+                  >
+                    {requestSubmitting ? 'Envoi...' : 'Envoyer la demande'}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

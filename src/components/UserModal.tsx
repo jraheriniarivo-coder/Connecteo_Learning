@@ -14,6 +14,7 @@ interface UserModalProps {
   open: boolean;
   editingUser: Profile | null;
   currentUserRole?: UserRole;
+  managerCandidates?: Profile[];
   onClose: () => void;
   onSaved: () => Promise<void>;
 }
@@ -22,6 +23,7 @@ export const UserModal: React.FC<UserModalProps> = ({
   open,
   editingUser,
   currentUserRole = 'admin',
+  managerCandidates = [],
   onClose,
   onSaved,
 }) => {
@@ -29,11 +31,13 @@ export const UserModal: React.FC<UserModalProps> = ({
 
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [matricule, setMatricule] = useState('');
   const [bu, setBu] = useState('');
   const [fonction, setFonction] = useState('');
-  const [role, setRole] = useState<'apprenant' | 'formateur' | 'admin'>('apprenant');
+  const [role, setRole] = useState<'apprenant' | 'manager' | 'formateur' | 'admin'>('apprenant');
+  const [managerId, setManagerId] = useState('');
 
   // Interne / Externe & accès B2B
   const [userType, setUserType] = useState<UserCategory>('interne');
@@ -54,6 +58,7 @@ export const UserModal: React.FC<UserModalProps> = ({
     if (editingUser) {
       setFullName(editingUser.full_name || '');
       setUsername(editingUser.username || '');
+      setEmail(editingUser.email || '');
       setPassword('');
       setMatricule(editingUser.matricule || '');
       setBu(editingUser.bu || '');
@@ -67,9 +72,18 @@ export const UserModal: React.FC<UserModalProps> = ({
             ? 'admin'
             : normalizedRole === 'formateur'
             ? 'formateur'
+            : normalizedRole === 'manager'
+            ? 'manager'
             : 'apprenant'
         );
       }
+
+      const matchedManager = managerCandidates.find(
+        (m) =>
+          (editingUser.manager_id && m.id === editingUser.manager_id) ||
+          (editingUser.manager_username && m.username === editingUser.manager_username)
+      );
+      setManagerId(matchedManager?.id || editingUser.manager_id || '');
 
       const cat = normalizeUserCategory(editingUser);
       setUserType(cat);
@@ -93,11 +107,13 @@ export const UserModal: React.FC<UserModalProps> = ({
       const today = getTodayIso();
       setFullName('');
       setUsername('');
+      setEmail('');
       setPassword('');
       setMatricule('');
       setBu('');
       setFonction('');
       setRole('apprenant');
+      setManagerId('');
       setUserType('interne');
       setCompanyName('');
       setAccessStartDate(today);
@@ -107,7 +123,7 @@ export const UserModal: React.FC<UserModalProps> = ({
       setExtensionUntil('');
       setExtensionReason('');
     }
-  }, [open, editingUser, isTrainer]);
+  }, [open, editingUser, isTrainer, managerCandidates]);
 
   const previewSummary = useMemo(
     () =>
@@ -167,8 +183,9 @@ export const UserModal: React.FC<UserModalProps> = ({
     if (
       isTrainer &&
       editingUser &&
-      ((editingUser.role || 'apprenant').toLowerCase() === 'admin' ||
-        (editingUser.role || 'apprenant').toLowerCase() === 'formateur')
+      ['admin', 'formateur', 'manager'].includes(
+        (editingUser.role || 'apprenant').toLowerCase()
+      )
     ) {
       setErrorMsg(
         'En tant que formateur, vous ne pouvez modifier que des profils collaborateurs (apprenants).'
@@ -176,16 +193,23 @@ export const UserModal: React.FC<UserModalProps> = ({
       return;
     }
 
-    const effectiveRole: 'apprenant' | 'formateur' | 'admin' = isTrainer ? 'apprenant' : role;
+    const effectiveRole: 'apprenant' | 'manager' | 'formateur' | 'admin' = isTrainer
+      ? 'apprenant'
+      : role;
+
+    const selectedManager = managerCandidates.find((m) => m.id === managerId) || null;
 
     setSaving(true);
     const payload: Record<string, unknown> = {
       full_name: fullName.trim(),
       username: username.trim(),
+      email: email.trim() || null,
       matricule: matricule.trim() || null,
       bu: bu.trim() || null,
       fonction: fonction.trim() || null,
       role: effectiveRole,
+      manager_id: selectedManager ? selectedManager.id : null,
+      manager_username: selectedManager ? selectedManager.username : null,
       user_type: userType,
       company_name: userType === 'externe' ? companyName.trim() : null,
       access_start_date: userType === 'externe' && accessStartDate ? accessStartDate : null,
@@ -356,6 +380,42 @@ export const UserModal: React.FC<UserModalProps> = ({
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-bold text-[#243238] mb-1">
+                Adresse e-mail (pour notifications)
+              </label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Ex : marie.dupont@connecteo.fr"
+                className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm focus:outline-none focus:border-[#00afa9]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-[#243238] mb-1">
+                Manager direct de l&apos;apprenant
+              </label>
+              <select
+                value={managerId}
+                onChange={(e) => setManagerId(e.target.value)}
+                className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm bg-white focus:outline-none focus:border-[#00afa9]"
+              >
+                <option value="">Aucun manager direct assigné</option>
+                {managerCandidates
+                  .filter((m) => !editingUser || m.id !== editingUser.id)
+                  .map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.full_name || m.username} ({(m.role || 'manager').toUpperCase()}
+                      {m.bu ? ` · ${m.bu}` : ''})
+                    </option>
+                  ))}
+              </select>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
             <div>
               <label className="block text-xs font-bold text-[#243238] mb-1">
@@ -387,11 +447,14 @@ export const UserModal: React.FC<UserModalProps> = ({
                 value={isTrainer ? 'apprenant' : role}
                 disabled={isTrainer}
                 onChange={(e) =>
-                  setRole(e.target.value as 'apprenant' | 'formateur' | 'admin')
+                  setRole(
+                    e.target.value as 'apprenant' | 'manager' | 'formateur' | 'admin'
+                  )
                 }
                 className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm bg-white disabled:bg-[#f4f7f8] disabled:text-[#5d6c71] focus:outline-none focus:border-[#00afa9]"
               >
                 <option value="apprenant">Apprenant</option>
+                {!isTrainer && <option value="manager">Manager direct</option>}
                 {!isTrainer && <option value="formateur">Formateur</option>}
                 {!isTrainer && <option value="admin">Admin</option>}
               </select>

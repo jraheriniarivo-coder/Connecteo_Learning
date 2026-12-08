@@ -85,7 +85,8 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       {/* Right: Role preview selector + Lang switch + Notifications + Profile Dropdown */}
       <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
-        {(user.role === 'admin' || user.role === 'formateur') && onSwitchWorkspace && (
+        {(user.role === 'admin' || user.role === 'formateur' || user.role === 'manager') &&
+          onSwitchWorkspace && (
           <label className="hidden md:flex items-center gap-2 text-[11px] text-[#71818a]">
             <span>{t.previewRole}</span>
             <select
@@ -97,7 +98,11 @@ export const TopBar: React.FC<TopBarProps> = ({
               className="h-[34px] px-2.5 rounded-[7px] border border-[#e5ecee] bg-white text-[11px] font-semibold text-[#172b36] focus:outline-none focus:border-[#00afa9] cursor-pointer"
             >
               <option value="admin">
-                {user.role === 'formateur' ? t.trainerView : t.adminView}
+                {user.role === 'formateur'
+                  ? t.trainerView
+                  : user.role === 'manager'
+                  ? t.managerView
+                  : t.adminView}
               </option>
               <option value="learner">{t.learnerView}</option>
             </select>
@@ -153,13 +158,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                   {workspaceMode === 'admin'
                     ? user.role === 'formateur'
                       ? t.trainerSpace
+                      : user.role === 'manager'
+                      ? t.managerSpace
                       : t.adminSpace
                     : t.learnerSpace}{' '}
                   · @{user.username}
                 </small>
               </div>
 
-              {(user.role === 'admin' || user.role === 'formateur') && onSwitchWorkspace && (
+              {(user.role === 'admin' || user.role === 'formateur' || user.role === 'manager') &&
+                onSwitchWorkspace && (
                 <button
                   type="button"
                   onClick={() => {
@@ -174,6 +182,8 @@ export const TopBar: React.FC<TopBarProps> = ({
                       ? t.switchToLearner
                       : user.role === 'formateur'
                       ? t.switchToTrainer
+                      : user.role === 'manager'
+                      ? t.switchToManager
                       : t.switchToAdmin}
                   </span>
                 </button>

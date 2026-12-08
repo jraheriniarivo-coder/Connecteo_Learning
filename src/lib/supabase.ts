@@ -1,11 +1,20 @@
 import { createClient } from '@supabase/supabase-js';
-import type { Course, UserCategory } from '../types';
+import type { Course, CourseNotificationSettings, UserCategory } from '../types';
 import {
   mergeProfileWithLocalExternalMeta,
   normalizeUserCategory,
   saveLocalExternalProfileMeta,
 } from './externalAccess';
 import { mergeProfileWithTimeMeta } from './platformTimeTracker';
+import {
+  mergeCourseWithNotificationSettings,
+  mergeProfileWithManagerMeta,
+  normalizeCourseNotificationSettings,
+  saveLocalCourseNotificationSettings,
+  saveLocalManagerProfileMeta,
+  saveRequestWorkflowMeta,
+  type RequestWorkflowMeta,
+} from './managerWorkflow';
 
 const DEFAULT_SUPABASE_URL = 'https://ctnazdgyvxfcrhbbirtw.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_6h_1Y7rSY-rA2apOor-nGA_K5Kkiggt';
@@ -37,7 +46,18 @@ ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS extension_reason 
 -- Compteur de temps passé sur la plateforme (apprenants)
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS time_spent_seconds integer DEFAULT 0;
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS last_active_at text;
-ALTER TABLE IF EXISTS public.progress ADD COLUMN IF NOT EXISTS time_spent_seconds integer DEFAULT 0;`;
+ALTER TABLE IF EXISTS public.progress ADD COLUMN IF NOT EXISTS time_spent_seconds integer DEFAULT 0;
+
+-- Manager direct, email & circuit de validation/notifications
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS email text;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS manager_id text;
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS manager_username text;
+ALTER TABLE IF EXISTS public.courses ADD COLUMN IF NOT EXISTS notification_settings jsonb;
+ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS manager_id text;
+ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS manager_username text;
+ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS manager_status text DEFAULT 'pending';
+ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS trainer_status text DEFAULT 'pending';
+ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS notification_channel text;`;
 
 function resolveSupabaseConfig(): {
   url: string;
@@ -182,7 +202,20 @@ export async function saveCourseResilient(
     const { data, error } = await query;
 
     if (!error) {
-      return { data: (data as Course | null) ?? null, error: null };
+      const savedCourse = (data as Course | null) ?? null;
+      if ('notification_settings' in payload && payload.notification_settings) {
+        const targetId = savedCourse?.id ?? editId;
+        saveLocalCourseNotificationSettings(
+          targetId,
+          normalizeCourseNotificationSettings(
+            payload.notification_settings as Partial<CourseNotificationSettings>
+          )
+        );
+      }
+      return {
+        data: savedCourse ? mergeCourseWithNotificationSettings(savedCourse) : null,
+        error: null,
+      };
     }
 
     if (isSupabaseNetworkError(error.message)) {
@@ -241,7 +274,13 @@ export async function saveUserProfileResilient(
     extension_reason: (payload.extension_reason as string | null | undefined) ?? null,
   };
 
-  for (let attempt = 0; attempt < 15; attempt++) {
+  const requestedManagerMeta = {
+    email: (payload.email as string | null | undefined) ?? null,
+    manager_id: (payload.manager_id as string | null | undefined) ?? null,
+    manager_username: (payload.manager_username as string | null | undefined) ?? null,
+  };
+
+  for (let attempt = 0; attempt < 18; attempt++) {
     const query = editId
       ? supabaseClient
           .from('profiles')
@@ -258,6 +297,12 @@ export async function saveUserProfileResilient(
     const { data, error } = await query;
     if (!error) {
       const saved = (data as { id: string; username: string; full_name?: string; role?: string } | null) ?? null;
+      const keyList = [
+        saved?.id,
+        editId,
+        String(workingPayload.id || ''),
+        String(payload.username || ''),
+      ];
       if (
         'user_type' in payload ||
         'company_name' in payload ||
@@ -267,10 +312,10 @@ export async function saveUserProfileResilient(
         'extension_until' in payload ||
         'extension_reason' in payload
       ) {
-        saveLocalExternalProfileMeta(
-          [saved?.id, editId, String(workingPayload.id || ''), String(payload.username || '')],
-          requestedExtMeta
-        );
+        saveLocalExternalProfileMeta(keyList, requestedExtMeta);
+      }
+      if ('email' in payload || 'manager_id' in payload || 'manager_username' in payload) {
+        saveLocalManagerProfileMeta(keyList, requestedManagerMeta);
       }
       return {
         data: saved,
@@ -317,6 +362,7 @@ export async function saveUserProfileResilient(
 
         if (!upErr) {
           const saved = (upData as { id: string; username: string; full_name?: string; role?: string } | null) ?? null;
+          const keyList = [saved?.id, String(workingPayload.id || ''), String(payload.username || '')];
           if (
             'user_type' in payload ||
             'company_name' in payload ||
@@ -326,10 +372,10 @@ export async function saveUserProfileResilient(
             'extension_until' in payload ||
             'extension_reason' in payload
           ) {
-            saveLocalExternalProfileMeta(
-              [saved?.id, String(workingPayload.id || ''), String(payload.username || '')],
-              requestedExtMeta
-            );
+            saveLocalExternalProfileMeta(keyList, requestedExtMeta);
+          }
+          if ('email' in payload || 'manager_id' in payload || 'manager_username' in payload) {
+            saveLocalManagerProfileMeta(keyList, requestedManagerMeta);
           }
           return {
             data: saved,
@@ -391,9 +437,11 @@ export async function ensureUserProfile(user: {
 
     if (existing) {
       return {
-        profile: mergeProfileWithTimeMeta(
-          mergeProfileWithLocalExternalMeta(
-            existing as { id: string; username: string; full_name?: string; role?: string }
+        profile: mergeProfileWithManagerMeta(
+          mergeProfileWithTimeMeta(
+            mergeProfileWithLocalExternalMeta(
+              existing as { id: string; username: string; full_name?: string; role?: string }
+            )
           )
         ),
         error: null,
@@ -410,6 +458,8 @@ export async function ensureUserProfile(user: {
       ? 'admin'
       : user.role === 'formateur'
       ? 'formateur'
+      : user.role === 'manager'
+      ? 'manager'
       : 'apprenant';
 
   const { data: created, error: createErr } = await saveUserProfileResilient({
@@ -423,6 +473,99 @@ export async function ensureUserProfile(user: {
   }
 
   return { profile: created, error: null };
+}
+
+/**
+ * Insère une demande d'inscription de façon résiliente (même si les colonnes
+ * manager_id / manager_status / trainer_status / notification_channel ne sont pas encore créées).
+ */
+export async function saveEnrollmentRequestResilient(
+  payload: Record<string, unknown>,
+  workflowMeta?: RequestWorkflowMeta
+): Promise<{ id: number | null; error: string | null }> {
+  if (SUPABASE_CONFIG_ERROR) {
+    return { id: null, error: SUPABASE_CONFIG_ERROR };
+  }
+  const workingPayload = { ...payload };
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const { data, error } = await supabaseClient
+      .from('enrollment_requests')
+      .insert(workingPayload)
+      .select('id')
+      .maybeSingle();
+
+    if (!error) {
+      const insertedId = (data as { id?: number } | null)?.id ?? null;
+      if (insertedId != null && workflowMeta) {
+        saveRequestWorkflowMeta(insertedId, workflowMeta);
+      }
+      return { id: insertedId, error: null };
+    }
+
+    if (isSupabaseNetworkError(error.message) || isSupabasePermissionError(error.message)) {
+      return { id: null, error: formatSupabaseError(error.message) };
+    }
+
+    const msg = error.message || '';
+    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
+    const matchPg = msg.match(/column "([^"]+)" of relation/i);
+    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+
+    if (missingCol && missingCol in workingPayload) {
+      delete workingPayload[missingCol];
+      continue;
+    }
+
+    return { id: null, error: formatSupabaseError(msg) };
+  }
+
+  return { id: null, error: 'Impossible d’enregistrer la demande de formation.' };
+}
+
+/**
+ * Met à jour le statut (et les étapes Manager/Formateur) d'une demande d'inscription de manière résiliente.
+ */
+export async function updateEnrollmentRequestResilient(
+  requestId: number,
+  payload: Record<string, unknown>,
+  workflowMeta?: RequestWorkflowMeta
+): Promise<{ error: string | null }> {
+  if (workflowMeta) {
+    saveRequestWorkflowMeta(requestId, workflowMeta);
+  }
+  if (SUPABASE_CONFIG_ERROR) {
+    return { error: SUPABASE_CONFIG_ERROR };
+  }
+
+  const workingPayload = { ...payload };
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (Object.keys(workingPayload).length === 0) return { error: null };
+
+    const { error } = await supabaseClient
+      .from('enrollment_requests')
+      .update(workingPayload)
+      .eq('id', requestId);
+
+    if (!error) return { error: null };
+
+    if (isSupabaseNetworkError(error.message) || isSupabasePermissionError(error.message)) {
+      return { error: formatSupabaseError(error.message) };
+    }
+
+    const msg = error.message || '';
+    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
+    const matchPg = msg.match(/column "([^"]+)" of relation/i);
+    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    if (missingCol && missingCol in workingPayload) {
+      delete workingPayload[missingCol];
+      continue;
+    }
+
+    return { error: formatSupabaseError(msg) };
+  }
+
+  return { error: null };
 }
 
 /**

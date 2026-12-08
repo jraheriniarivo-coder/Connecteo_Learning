@@ -13,11 +13,15 @@ import {
   ChevronDown,
   ChevronUp,
   Video,
+  Bell,
+  Mail,
+  Tag,
 } from 'lucide-react';
 import type {
   Course,
   CourseBrandMode,
   CourseModule,
+  CourseNotificationSettings,
   CourseTheme,
   CourseType,
   InteractiveFormat,
@@ -36,6 +40,11 @@ import {
   type ExtractedSlide,
 } from '../lib/documentToInteractiveCourse';
 import { saveCourseResilient } from '../lib/supabase';
+import { addCustomTheme, getAvailableThemes } from '../lib/customThemes';
+import {
+  DEFAULT_COURSE_NOTIFICATION_SETTINGS,
+  normalizeCourseNotificationSettings,
+} from '../lib/managerWorkflow';
 
 interface CourseModalProps {
   open: boolean;
@@ -45,14 +54,6 @@ interface CourseModalProps {
   onClose: () => void;
   onSaved: (savedCourse: Course | null, action: 'save' | 'save_quit' | 'publish' | 'publish_assign') => Promise<void>;
 }
-
-const THEMES: CourseTheme[] = [
-  'Management',
-  'Communication',
-  'Commerciale',
-  'Relation client',
-  'Soft skills',
-];
 
 const VISIBILITY_LABELS: Record<VisibilityMode, string> = {
   assigned_only: 'Affectation uniquement',
@@ -76,6 +77,11 @@ export const CourseModal: React.FC<CourseModalProps> = ({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [theme, setTheme] = useState<CourseTheme>('Management');
+  const [availableThemes, setAvailableThemes] = useState<string[]>(() =>
+    getAvailableThemes(existingCourses)
+  );
+  const [addingTheme, setAddingTheme] = useState(false);
+  const [newThemeInput, setNewThemeInput] = useState('');
   const [niveau, setNiveau] = useState<number>(1);
   const [duree, setDuree] = useState('');
   const [type, setType] = useState<CourseType>('obligatoire');
@@ -88,6 +94,9 @@ export const CourseModal: React.FC<CourseModalProps> = ({
   const [availabilityDate, setAvailabilityDate] = useState('');
   const [deadline, setDeadline] = useState('');
   const [prerequisiteCourseId, setPrerequisiteCourseId] = useState<string>('');
+  const [notifSettings, setNotifSettings] = useState<CourseNotificationSettings>(
+    DEFAULT_COURSE_NOTIFICATION_SETTINGS
+  );
 
   // Manual modules
   const [modules, setModules] = useState<CourseModule[]>([]);
@@ -142,11 +151,20 @@ export const CourseModal: React.FC<CourseModalProps> = ({
     setDocVideoWarnings([]);
     setExpandedDocSlideIdx(null);
 
+    setAvailableThemes(getAvailableThemes(existingCourses));
+    setAddingTheme(false);
+    setNewThemeInput('');
+
     if (editingCourse) {
       setEditId(editingCourse.id);
       setTitle(editingCourse.title || '');
       setDescription(editingCourse.description || '');
-      setTheme((editingCourse.theme as CourseTheme) || 'Management');
+      const initialTheme = (editingCourse.theme || 'Management').trim();
+      setTheme(initialTheme);
+      if (initialTheme) {
+        const res = addCustomTheme(initialTheme);
+        setAvailableThemes(getAvailableThemes(existingCourses, res.themes));
+      }
       setNiveau(editingCourse.niveau || 1);
       setDuree(editingCourse.duree || '');
       setType(editingCourse.type || 'obligatoire');
@@ -168,6 +186,9 @@ export const CourseModal: React.FC<CourseModalProps> = ({
         editingCourse.prerequisite_course_id
           ? String(editingCourse.prerequisite_course_id)
           : ''
+      );
+      setNotifSettings(
+        normalizeCourseNotificationSettings(editingCourse.notification_settings)
       );
       setModules(
         editingCourse.modules ? JSON.parse(JSON.stringify(editingCourse.modules)) : []
@@ -197,15 +218,30 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       setAvailabilityDate('');
       setDeadline('');
       setPrerequisiteCourseId('');
+      setNotifSettings(DEFAULT_COURSE_NOTIFICATION_SETTINGS);
       setModules([]);
       setHtmlContent(null);
       setHtmlFileName('');
       setParsedPreview(null);
       setMode('manual');
     }
-  }, [open, editingCourse]);
+  }, [open, editingCourse, existingCourses]);
 
   if (!open) return null;
+
+  const handleAddTheme = () => {
+    const trimmed = newThemeInput.trim();
+    if (!trimmed) return;
+    const { added, themes } = addCustomTheme(trimmed);
+    const merged = getAvailableThemes(existingCourses, themes);
+    setAvailableThemes(merged);
+    if (added) {
+      setTheme(added);
+    }
+    setNewThemeInput('');
+    setAddingTheme(false);
+    setInfoMsg(`Thématique "${added || trimmed}" ajoutée et sélectionnée.`);
+  };
 
   const handleHtmlFileSelected = async (file: File | undefined) => {
     if (!file) return;
@@ -220,7 +256,11 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       // Auto-remplit tous les champs sans obliger l'utilisateur à les saisir
       setTitle(parsed.title);
       setDescription(parsed.description);
-      setTheme(parsed.theme);
+      if (parsed.theme) {
+        const res = addCustomTheme(parsed.theme);
+        setAvailableThemes(getAvailableThemes(existingCourses, res.themes));
+        setTheme(res.added || parsed.theme);
+      }
       setNiveau(parsed.niveau);
       setDuree(parsed.duree);
       setType(parsed.type);
@@ -440,6 +480,10 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       prerequisite_course_id:
         visibilityMode === 'unlock_by_progression' && prerequisiteCourseId
           ? Number(prerequisiteCourseId)
+          : null,
+      notification_settings:
+        visibilityMode === 'auto_enrollment_with_validation'
+          ? normalizeCourseNotificationSettings(notifSettings)
           : null,
     };
 
@@ -720,7 +764,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                           onChange={(e) => setAllowOverride(e.target.checked)}
                           className="accent-[#00afa9]"
                         />
-                        <span>Ajuster titre / durée / visibilité</span>
+                        <span>Ajuster titre / thématique / visibilité / notifications</span>
                       </label>
                     </div>
 
@@ -1147,18 +1191,52 @@ export const CourseModal: React.FC<CourseModalProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-[#243238] mb-1">Thématique</label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-bold text-[#243238]">Thématique</label>
+                    <button
+                      type="button"
+                      onClick={() => setAddingTheme((v) => !v)}
+                      className="text-[11px] font-bold text-[#087c78] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Tag className="w-3 h-3" />
+                      <span>{addingTheme ? 'Fermer' : '+ Ajouter'}</span>
+                    </button>
+                  </div>
                   <select
                     value={theme}
                     onChange={(e) => setTheme(e.target.value as CourseTheme)}
                     className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm bg-white focus:outline-none focus:border-[#00afa9]"
                   >
-                    {THEMES.map((t) => (
+                    {availableThemes.map((t) => (
                       <option key={t} value={t}>
                         {t}
                       </option>
                     ))}
                   </select>
+                  {addingTheme && (
+                    <div className="mt-2 flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={newThemeInput}
+                        onChange={(e) => setNewThemeInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddTheme();
+                          }
+                        }}
+                        placeholder="Nouvelle thématique..."
+                        className="flex-1 min-w-0 h-8 px-2.5 rounded-lg border border-[#00afa9] text-xs bg-white focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddTheme}
+                        className="h-8 px-2.5 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold shrink-0 cursor-pointer"
+                      >
+                        Ajouter
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -1258,6 +1336,159 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                     onChange={(e) => setDeadline(e.target.value)}
                     className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm bg-white focus:outline-none focus:border-[#00afa9]"
                   />
+                </div>
+              )}
+
+              {visibilityMode === 'auto_enrollment_with_validation' && (
+                <div className="p-4 rounded-xl border border-[#cce1e1] bg-[#f7fbfb] space-y-3.5">
+                  <div className="flex items-start gap-2.5">
+                    <span className="w-8 h-8 rounded-lg bg-[#e8f8f6] text-[#087c78] flex items-center justify-center shrink-0">
+                      <Bell className="w-4 h-4" />
+                    </span>
+                    <div>
+                      <h4 className="text-xs font-extrabold text-[#096475]">
+                        Validation Manager &amp; Formateur · Notifications des demandes
+                      </h4>
+                      <p className="text-[11px] text-[#64767e]">
+                        Configurez le circuit d&apos;approbation et les canaux de notification lorsqu&apos;un apprenant demande à s&apos;inscrire.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="flex items-start gap-2 p-2.5 rounded-lg border border-[#dce7e9] bg-white text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={notifSettings.requireManagerValidation}
+                        onChange={(e) =>
+                          setNotifSettings((prev) => ({
+                            ...prev,
+                            requireManagerValidation: e.target.checked,
+                          }))
+                        }
+                        className="mt-0.5 accent-[#00afa9]"
+                      />
+                      <span>
+                        <strong className="block text-[#172b36]">Validation Manager direct</strong>
+                        <span className="text-[11px] text-[#64767e]">
+                          Le manager assigné à l&apos;apprenant valide la demande en étape 1
+                        </span>
+                      </span>
+                    </label>
+
+                    <label className="flex items-start gap-2 p-2.5 rounded-lg border border-[#dce7e9] bg-white text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={notifSettings.requireTrainerValidation}
+                        onChange={(e) =>
+                          setNotifSettings((prev) => ({
+                            ...prev,
+                            requireTrainerValidation: e.target.checked,
+                          }))
+                        }
+                        className="mt-0.5 accent-[#00afa9]"
+                      />
+                      <span>
+                        <strong className="block text-[#172b36]">Validation Formateur / Admin</strong>
+                        <span className="text-[11px] text-[#64767e]">
+                          Le formateur confirme l&apos;inscription finale après accord manager
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="space-y-2">
+                    <p className="text-[11px] font-bold text-[#243238]">
+                      Canaux de notification à déclencher
+                    </p>
+                    <div className="flex flex-wrap gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#243238] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={notifSettings.notifyInApp}
+                          onChange={(e) =>
+                            setNotifSettings((prev) => ({
+                              ...prev,
+                              notifyInApp: e.target.checked,
+                            }))
+                          }
+                          className="accent-[#00afa9]"
+                        />
+                        <span>Notification plateforme (cloche Manager &amp; Formateur)</span>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#243238] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={notifSettings.notifyByEmail}
+                          onChange={(e) =>
+                            setNotifSettings((prev) => ({
+                              ...prev,
+                              notifyByEmail: e.target.checked,
+                            }))
+                          }
+                          className="accent-[#00afa9]"
+                        />
+                        <Mail className="w-3.5 h-3.5 text-[#087c78]" />
+                        <span>Notification par e-mail</span>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#243238] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={notifSettings.notifyByWebhook}
+                          onChange={(e) =>
+                            setNotifSettings((prev) => ({
+                              ...prev,
+                              notifyByWebhook: e.target.checked,
+                            }))
+                          }
+                          className="accent-[#00afa9]"
+                        />
+                        <span>Webhook externe (Teams / Slack / Make / API)</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {notifSettings.notifyByEmail && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#243238] mb-1">
+                        Adresses e-mail complémentaires à notifier (optionnel, séparées par des virgules)
+                      </label>
+                      <input
+                        type="text"
+                        value={notifSettings.extraEmails || ''}
+                        onChange={(e) =>
+                          setNotifSettings((prev) => ({
+                            ...prev,
+                            extraEmails: e.target.value,
+                          }))
+                        }
+                        placeholder="Ex : formation@connecteo.fr, rh@connecteo.fr"
+                        className="w-full h-9 px-3 rounded-lg border border-[#dce7e9] bg-white text-xs focus:outline-none focus:border-[#00afa9]"
+                      />
+                    </div>
+                  )}
+
+                  {notifSettings.notifyByWebhook && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#243238] mb-1">
+                        URL du Webhook de notification (POST JSON)
+                      </label>
+                      <input
+                        type="url"
+                        value={notifSettings.webhookUrl || ''}
+                        onChange={(e) =>
+                          setNotifSettings((prev) => ({
+                            ...prev,
+                            webhookUrl: e.target.value,
+                          }))
+                        }
+                        placeholder="https://hooks.slack.com/services/... ou Webhook Teams / Zapier"
+                        className="w-full h-9 px-3 rounded-lg border border-[#dce7e9] bg-white text-xs focus:outline-none focus:border-[#00afa9]"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 

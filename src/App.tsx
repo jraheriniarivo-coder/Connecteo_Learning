@@ -17,8 +17,10 @@ import {
   formatSupabaseError,
   isSupabaseNetworkError,
   isSupabasePermissionError,
+  saveEnrollmentRequestResilient,
   saveUserProfileResilient,
   syncLearnerPlatformTimeToSupabase,
+  updateEnrollmentRequestResilient,
   SUPABASE_CONFIG_ERROR,
   SUPABASE_PERMISSIONS_SQL,
   supabaseClient,
@@ -43,6 +45,14 @@ import {
   mergeProfileWithTimeMeta,
   recordPlatformTimeDelta,
 } from './lib/platformTimeTracker';
+import {
+  dispatchEnrollmentNotification,
+  isLearnerAssignedToManager,
+  mergeCourseWithNotificationSettings,
+  mergeProfileWithManagerMeta,
+  mergeRequestWithWorkflowMeta,
+  normalizeCourseNotificationSettings,
+} from './lib/managerWorkflow';
 import { useRef } from 'react';
 
 export default function App() {
@@ -59,7 +69,9 @@ export default function App() {
     try {
       const raw = sessionStorage.getItem('sessionUser');
       const parsed = raw ? (JSON.parse(raw) as UserSession) : null;
-      return parsed?.role === 'admin' || parsed?.role === 'formateur'
+      return parsed?.role === 'admin' ||
+        parsed?.role === 'formateur' ||
+        parsed?.role === 'manager'
         ? 'admin'
         : 'learner';
     } catch {
@@ -148,10 +160,16 @@ export default function App() {
         }
       }
 
-      const loadedCourses: Course[] = (coursesRes.data as Course[] | null) || [];
+      const loadedCourses: Course[] = (
+        (coursesRes.data as Course[] | null) || []
+      ).map((c) => mergeCourseWithNotificationSettings(c));
       const loadedProfiles: Profile[] = (
         (profilesRes.data as Profile[] | null) || []
-      ).map((p) => mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(p)));
+      ).map((p) =>
+        mergeProfileWithManagerMeta(
+          mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(p))
+        )
+      );
       const loadedProgress: ProgressRecord[] = (progressRes.data as ProgressRecord[] | null) || [];
 
       // Groupes
@@ -190,7 +208,9 @@ export default function App() {
       if (!currentProfile && !firstError) {
         const { profile: ensured } = await ensureUserProfile(activeUser);
         if (ensured) {
-          currentProfile = mergeProfileWithLocalExternalMeta(ensured as Profile);
+          currentProfile = mergeProfileWithManagerMeta(
+            mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(ensured as Profile))
+          );
           if (!loadedProfiles.some((p) => p.id === currentProfile?.id)) {
             loadedProfiles.push(currentProfile);
           }
@@ -204,6 +224,9 @@ export default function App() {
           if (!prev) return prev;
           const nextUser: UserSession = {
             ...prev,
+            email: currentProfile?.email ?? prev.email ?? null,
+            manager_id: currentProfile?.manager_id ?? prev.manager_id ?? null,
+            manager_username: currentProfile?.manager_username ?? prev.manager_username ?? null,
             user_type: currentProfile?.user_type ?? prev.user_type,
             company_name: currentProfile?.company_name ?? prev.company_name ?? null,
             access_start_date:
@@ -217,6 +240,9 @@ export default function App() {
             last_active_at: currentProfile?.last_active_at ?? prev.last_active_at ?? null,
           };
           const same =
+            prev.email === nextUser.email &&
+            prev.manager_id === nextUser.manager_id &&
+            prev.manager_username === nextUser.manager_username &&
             prev.user_type === nextUser.user_type &&
             prev.company_name === nextUser.company_name &&
             prev.access_start_date === nextUser.access_start_date &&
@@ -277,8 +303,12 @@ export default function App() {
 
       setCourses(loadedCourses);
 
-      // Pending notifications for admin & formateur
-      if (activeUser.role === 'admin' || activeUser.role === 'formateur') {
+      // Pending notifications for admin, formateur & manager
+      if (
+        activeUser.role === 'admin' ||
+        activeUser.role === 'formateur' ||
+        activeUser.role === 'manager'
+      ) {
         const { data: reqData } = await supabaseClient
           .from('enrollment_requests')
           .select(
@@ -286,7 +316,22 @@ export default function App() {
           )
           .eq('status', 'pending')
           .order('created_at', { ascending: false });
-        setPendingRequests((reqData as unknown as EnrollmentRequest[] | null) || []);
+        const hydrated = ((reqData as unknown as EnrollmentRequest[] | null) || []).map((r) =>
+          mergeRequestWithWorkflowMeta(r, loadedProfiles, loadedCourses)
+        );
+        const visibleRequests =
+          activeUser.role === 'manager'
+            ? hydrated.filter((r) => {
+                const learnerProf =
+                  loadedProfiles.find((p) => p.id === r.user_id || p.username === r.user_id) ||
+                  r.profiles;
+                return (
+                  isLearnerAssignedToManager(learnerProf, currentProfile, activeUser.username) &&
+                  r.manager_status === 'pending'
+                );
+              })
+            : hydrated;
+        setPendingRequests(visibleRequests);
       }
     } finally {
       setLoadingData(false);
@@ -455,7 +500,9 @@ export default function App() {
     sessionStorage.setItem('sessionUser', JSON.stringify(loggedUser));
     setUser(loggedUser);
     setWorkspaceMode(
-      loggedUser.role === 'admin' || loggedUser.role === 'formateur'
+      loggedUser.role === 'admin' ||
+        loggedUser.role === 'formateur' ||
+        loggedUser.role === 'manager'
         ? 'admin'
         : 'learner'
     );
@@ -479,7 +526,22 @@ export default function App() {
       )
       .eq('status', 'pending')
       .order('created_at', { ascending: false });
-    setPendingRequests((data as unknown as EnrollmentRequest[] | null) || []);
+    const hydrated = ((data as unknown as EnrollmentRequest[] | null) || []).map((r) =>
+      mergeRequestWithWorkflowMeta(r, profiles, courses)
+    );
+    const visibleRequests =
+      user?.role === 'manager'
+        ? hydrated.filter((r) => {
+            const learnerProf =
+              profiles.find((p) => p.id === r.user_id || p.username === r.user_id) ||
+              r.profiles;
+            return (
+              isLearnerAssignedToManager(learnerProf, activeProfileMatch, user.username) &&
+              r.manager_status === 'pending'
+            );
+          })
+        : hydrated;
+    setPendingRequests(visibleRequests);
     setNotifLoading(false);
   };
 
@@ -487,25 +549,127 @@ export default function App() {
     req: EnrollmentRequest,
     action: 'accept' | 'refuse'
   ) => {
+    const courseObj: Course = courses.find((c) => c.id === req.course_id) || {
+      id: req.course_id,
+      title: req.courses?.title || `Cours #${req.course_id}`,
+      description: '',
+      theme: 'Général',
+      niveau: 1,
+      duree: req.courses?.duree || '30 min',
+      color: '#00afa9',
+      type: 'information',
+      visibility_mode: req.courses?.visibility_mode || 'auto_enrollment_with_validation',
+      notification_settings: req.courses?.notification_settings ?? null,
+      modules: [],
+    };
+    const matchedLearner = profiles.find(
+      (p) => p.id === req.user_id || p.username === req.user_id
+    );
+    const learnerProf: Partial<Profile> = matchedLearner ?? {
+      id: req.user_id,
+      full_name: req.profiles?.full_name || 'Apprenant',
+      username: req.profiles?.username || '',
+      matricule: req.profiles?.matricule,
+      bu: req.profiles?.bu,
+      fonction: req.profiles?.fonction,
+      email: req.profiles?.email ?? null,
+    };
+    const managerProf =
+      profiles.find(
+        (p) =>
+          (req.manager_id && p.id === req.manager_id) ||
+          (req.manager_username && p.username === req.manager_username)
+      ) || null;
+    const settings = normalizeCourseNotificationSettings(courseObj.notification_settings);
+
     if (action === 'accept') {
-      const today = new Date().toISOString().split('T')[0];
-      const in30Days = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
-      await supabaseClient.from('enrollments').insert({
-        user_id: req.user_id,
-        course_id: req.course_id,
-        groupe: 'Validation Directe',
-        date_debut: today,
-        date_fin: in30Days,
-      });
-      await supabaseClient
-        .from('enrollment_requests')
-        .update({ status: 'approved' })
-        .eq('id', req.id);
+      if (user?.role === 'manager' && settings.requireTrainerValidation) {
+        // Étape 1 validée par le Manager direct -> transmis au Formateur / Admin
+        await updateEnrollmentRequestResilient(
+          req.id,
+          {
+            status: 'pending',
+            manager_status: 'approved',
+            trainer_status: 'pending',
+          },
+          {
+            manager_id: req.manager_id || managerProf?.id || null,
+            manager_username: req.manager_username || managerProf?.username || null,
+            manager_name: req.manager_name || managerProf?.full_name || managerProf?.username || null,
+            manager_status: 'approved',
+            trainer_status: 'pending',
+          }
+        );
+        await dispatchEnrollmentNotification({
+          requestId: req.id,
+          course: courseObj,
+          learner: learnerProf,
+          manager: managerProf,
+          allProfiles: profiles,
+          stage: 'trainer_review',
+          reason: req.reason || undefined,
+        });
+      } else {
+        // Validation finale (Formateur / Admin, ou Manager si validation Formateur désactivée)
+        const today = new Date().toISOString().split('T')[0];
+        const in30Days = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
+        await supabaseClient.from('enrollments').insert({
+          user_id: req.user_id,
+          course_id: req.course_id,
+          groupe: user?.role === 'manager' ? 'Validation Manager' : 'Validation Directe',
+          date_debut: today,
+          date_fin: in30Days,
+        });
+        const finalManagerStatus =
+          req.manager_status === 'pending' ? 'approved' : req.manager_status || 'approved';
+        await updateEnrollmentRequestResilient(
+          req.id,
+          {
+            status: 'approved',
+            manager_status: finalManagerStatus,
+            trainer_status: 'approved',
+          },
+          {
+            manager_status: finalManagerStatus,
+            trainer_status: 'approved',
+          }
+        );
+        await dispatchEnrollmentNotification({
+          requestId: req.id,
+          course: courseObj,
+          learner: learnerProf,
+          manager: managerProf,
+          allProfiles: profiles,
+          stage: 'approved',
+          reason: req.reason || undefined,
+        });
+      }
     } else {
-      await supabaseClient
-        .from('enrollment_requests')
-        .update({ status: 'rejected' })
-        .eq('id', req.id);
+      const nextManagerStatus =
+        user?.role === 'manager' ? 'rejected' : req.manager_status || 'pending';
+      const nextTrainerStatus =
+        user?.role !== 'manager' ? 'rejected' : req.trainer_status || 'pending';
+      await updateEnrollmentRequestResilient(
+        req.id,
+        {
+          status: 'rejected',
+          manager_status: nextManagerStatus,
+          trainer_status: nextTrainerStatus,
+        },
+        {
+          manager_status: nextManagerStatus,
+          trainer_status: nextTrainerStatus,
+        }
+      );
+      await dispatchEnrollmentNotification({
+        requestId: req.id,
+        course: courseObj,
+        learner: learnerProf,
+        manager: managerProf,
+        allProfiles: profiles,
+        stage: 'rejected',
+        reason: req.reason || undefined,
+      });
     }
     await refreshNotifications();
     await loadAllData(user);
@@ -520,18 +684,36 @@ export default function App() {
     rows: Array<Record<string, string>>
   ): Promise<{ count: number; error?: string }> => {
     let importedCount = 0;
+    const knownByUsername = new Map<string, string>();
+    profiles.forEach((p) => {
+      if (p.username && p.id) knownByUsername.set(p.username.toLowerCase(), p.id);
+    });
+
     for (const row of rows) {
       const normalizedType = normalizeUserCategory({
         user_type: (row.user_type || row.type || 'interne') as 'interne' | 'externe',
         company_name: row.company_name || row.societe || row.entreprise || null,
       });
+      const rawRole = (row.role || 'apprenant').trim().toLowerCase();
+      const safeRole =
+        rawRole === 'admin' || rawRole === 'formateur' || rawRole === 'manager'
+          ? rawRole
+          : 'apprenant';
+      const mgrUsername = (row.manager_username || row.manager || '').trim() || null;
+      const mgrId = mgrUsername
+        ? knownByUsername.get(mgrUsername.toLowerCase()) || null
+        : null;
+
       const payload: Record<string, unknown> = {
         full_name: (row.full_name || '').trim(),
         username: (row.username || '').trim(),
+        email: (row.email || '').trim() || null,
         matricule: (row.matricule || '').trim() || null,
         bu: (row.bu || '').trim() || null,
         fonction: (row.fonction || '').trim() || null,
-        role: (row.role || 'apprenant').trim().toLowerCase(),
+        role: safeRole,
+        manager_id: mgrId,
+        manager_username: mgrUsername,
         user_type: normalizedType,
         company_name:
           normalizedType === 'externe'
@@ -561,9 +743,12 @@ export default function App() {
       if (row.password && row.password.trim()) {
         payload.password = row.password.trim();
       }
-      const { error } = await saveUserProfileResilient(payload);
+      const { data: savedRow, error } = await saveUserProfileResilient(payload);
       if (error) {
         return { count: importedCount, error };
+      }
+      if (savedRow?.username && savedRow?.id) {
+        knownByUsername.set(savedRow.username.toLowerCase(), savedRow.id);
       }
       importedCount++;
     }
@@ -591,7 +776,12 @@ export default function App() {
   const handleRequestEnrollment = async (
     courseId: number,
     reason: string
-  ): Promise<{ error?: string }> => {
+  ): Promise<{
+    error?: string;
+    mailtoHref?: string;
+    channels?: string[];
+    managerName?: string | null;
+  }> => {
     if (!user) return { error: 'Non connecté.' };
     const { profile: profileData, error: profileErr } = await ensureUserProfile(user);
 
@@ -601,16 +791,91 @@ export default function App() {
       };
     }
 
-    const { error } = await supabaseClient.from('enrollment_requests').insert({
-      user_id: profileData.id,
-      course_id: courseId,
+    const hydratedLearner: Partial<Profile> =
+      profiles.find((p) => p.id === profileData.id || p.username === profileData.username) ||
+      (profileData as Partial<Profile>);
+
+    const courseObj: Course = courses.find((c) => c.id === courseId) || {
+      id: courseId,
+      title: `Formation #${courseId}`,
+      description: '',
+      theme: 'Général',
+      niveau: 1,
+      duree: '30 min',
+      color: '#00afa9',
+      type: 'information',
+      visibility_mode: 'auto_enrollment_with_validation',
+      modules: [],
+    };
+
+    const managerProf =
+      profiles.find(
+        (p) =>
+          (hydratedLearner.manager_id && p.id === hydratedLearner.manager_id) ||
+          (hydratedLearner.manager_username &&
+            p.username === hydratedLearner.manager_username)
+      ) || null;
+
+    const settings = normalizeCourseNotificationSettings(courseObj.notification_settings);
+    const needsManagerStep = Boolean(managerProf && settings.requireManagerValidation);
+    const channelsLabel = [
+      settings.notifyInApp ? 'Plateforme' : '',
+      settings.notifyByEmail ? 'E-mail' : '',
+      settings.notifyByWebhook && settings.webhookUrl ? 'Webhook' : '',
+    ]
+      .filter(Boolean)
+      .join(' + ');
+
+    const { id: insertedId, error } = await saveEnrollmentRequestResilient(
+      {
+        user_id: profileData.id,
+        course_id: courseId,
+        reason,
+        status: 'pending',
+        manager_id: managerProf?.id || hydratedLearner.manager_id || null,
+        manager_username:
+          managerProf?.username || hydratedLearner.manager_username || null,
+        manager_status: needsManagerStep ? 'pending' : 'skipped',
+        trainer_status: 'pending',
+        notification_channel: channelsLabel || 'Plateforme',
+      },
+      {
+        manager_id: managerProf?.id || hydratedLearner.manager_id || null,
+        manager_username:
+          managerProf?.username || hydratedLearner.manager_username || null,
+        manager_name: managerProf
+          ? managerProf.full_name || managerProf.username
+          : hydratedLearner.manager_username
+          ? `@${hydratedLearner.manager_username}`
+          : null,
+        manager_status: needsManagerStep ? 'pending' : 'skipped',
+        trainer_status: 'pending',
+        notification_channel: channelsLabel || 'Plateforme',
+      }
+    );
+
+    if (error) return { error };
+
+    const notifRes = await dispatchEnrollmentNotification({
+      requestId: insertedId,
+      course: courseObj,
+      learner: hydratedLearner,
+      manager: managerProf,
+      allProfiles: profiles,
+      stage: needsManagerStep ? 'manager_review' : 'trainer_review',
       reason,
-      status: 'pending',
     });
 
-    if (error) return { error: formatSupabaseError(error.message) };
     await loadAllData(user);
-    return {};
+    return {
+      mailtoHref: notifRes.mailtoHref,
+      channels: notifRes.channels,
+      managerName: managerProf
+        ? managerProf.full_name || managerProf.username
+        : hydratedLearner.manager_username
+        ? `@${hydratedLearner.manager_username}`
+        : null,
+    };
   };
 
   if (!user) {
@@ -632,14 +897,25 @@ export default function App() {
   }
 
   const str = APP_STRINGS[lang];
-  const canManage = user.role === 'admin' || user.role === 'formateur';
-  const adminNav: NavItem[] = [
-    { id: 'global', label: str.overview },
-    { id: 'cours', label: str.courses },
-    { id: 'utilisateurs', label: str.users },
-    { id: 'resultats', label: str.results },
-    { id: 'extractions', label: str.extractions },
-  ];
+  const isManagerRole = user.role === 'manager';
+  const canManage =
+    user.role === 'admin' || user.role === 'formateur' || isManagerRole;
+  const adminNav: NavItem[] = isManagerRole
+    ? [
+        { id: 'global', label: str.overview },
+        { id: 'utilisateurs', label: 'Mes apprenants' },
+        { id: 'resultats', label: str.results },
+        { id: 'extractions', label: str.extractions },
+      ]
+    : [
+        { id: 'global', label: str.overview },
+        { id: 'cours', label: str.courses },
+        { id: 'utilisateurs', label: str.users },
+        { id: 'resultats', label: str.results },
+        { id: 'extractions', label: str.extractions },
+      ];
+  const effectiveAdminTab: AdminTab =
+    isManagerRole && adminTab === 'cours' ? 'global' : adminTab;
   const learnerNav: NavItem[] = [
     { id: 'dashboard', label: str.dashboard },
     { id: 'catalogue', label: str.catalog },
@@ -655,7 +931,7 @@ export default function App() {
       <SidebarNav
         user={user}
         navItems={workspaceMode === 'admin' ? adminNav : learnerNav}
-        activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
+        activeNav={workspaceMode === 'admin' ? effectiveAdminTab : learnerTab}
         onSelectNav={(id) => {
           if (workspaceMode === 'admin') {
             setAdminTab(id as AdminTab);
@@ -689,9 +965,9 @@ export default function App() {
         <TopBar
           user={user}
           navItems={workspaceMode === 'admin' ? adminNav : learnerNav}
-          activeNav={workspaceMode === 'admin' ? adminTab : learnerTab}
+          activeNav={workspaceMode === 'admin' ? effectiveAdminTab : learnerTab}
           activeSubLabel={
-            workspaceMode === 'admin' && adminTab === 'global' && globalSegment !== 'overview'
+            workspaceMode === 'admin' && effectiveAdminTab === 'global' && globalSegment !== 'overview'
               ? globalSegment === 'interne'
                 ? 'Interne'
                 : 'Externe'
@@ -762,11 +1038,12 @@ export default function App() {
           </div>
         ) : workspaceMode === 'admin' ? (
           <AdminDashboard
-            activeTab={adminTab}
+            activeTab={effectiveAdminTab}
             globalSegment={globalSegment}
             onChangeGlobalSegment={setGlobalSegment}
             userName={user.name}
             userRole={user.role}
+            currentUserUsername={user.username}
             lang={lang}
             courses={courses}
             groups={groups}
@@ -798,6 +1075,7 @@ export default function App() {
             lang={lang}
             user={user}
             courses={courses}
+            profiles={profiles}
             userEnrollments={userEnrollments}
             userPendingRequests={userPendingRequests}
             learnerProgress={learnerProgress}
@@ -866,6 +1144,8 @@ export default function App() {
         open={notifOpen}
         loading={notifLoading}
         requests={pendingRequests}
+        currentUserRole={user.role}
+        profiles={profiles}
         onClose={() => setNotifOpen(false)}
         onAction={handleNotifAction}
       />

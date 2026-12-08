@@ -3,6 +3,8 @@ import type { UserCategory, UserRole, UserSession } from '../types';
 import { supabaseClient } from '../lib/supabase';
 import { mergeProfileWithLocalExternalMeta } from '../lib/externalAccess';
 
+import { mergeProfileWithManagerMeta } from '../lib/managerWorkflow';
+
 interface LoginViewProps {
   onLogin: (user: UserSession) => void;
 }
@@ -11,7 +13,10 @@ interface ProfileAuthRecord {
   id?: string;
   username: string;
   full_name?: string;
+  email?: string | null;
   role?: string;
+  manager_id?: string | null;
+  manager_username?: string | null;
   matricule?: string | null;
   password?: string | null;
   user_type?: UserCategory;
@@ -27,6 +32,7 @@ function normalizeUserRole(raw?: string | null): UserRole {
   const r = (raw || '').toLowerCase().trim();
   if (r === 'admin') return 'admin';
   if (r === 'formateur') return 'formateur';
+  if (r === 'manager') return 'manager';
   return 'apprenant';
 }
 
@@ -34,24 +40,32 @@ function buildUserSessionFromRecord(
   record: ProfileAuthRecord,
   resolvedRole: UserRole
 ): UserSession {
-  const merged = mergeProfileWithLocalExternalMeta({
-    id: record.id,
-    username: record.username,
-    full_name: record.full_name,
-    role: record.role,
-    matricule: record.matricule ?? undefined,
-    user_type: record.user_type,
-    company_name: record.company_name ?? null,
-    access_start_date: record.access_start_date ?? null,
-    access_end_date: record.access_end_date ?? null,
-    extension_days: record.extension_days ?? 0,
-    extension_until: record.extension_until ?? null,
-    extension_reason: record.extension_reason ?? null,
-  });
+  const merged = mergeProfileWithManagerMeta(
+    mergeProfileWithLocalExternalMeta({
+      id: record.id,
+      username: record.username,
+      full_name: record.full_name,
+      email: record.email ?? null,
+      role: record.role,
+      manager_id: record.manager_id ?? null,
+      manager_username: record.manager_username ?? null,
+      matricule: record.matricule ?? undefined,
+      user_type: record.user_type,
+      company_name: record.company_name ?? null,
+      access_start_date: record.access_start_date ?? null,
+      access_end_date: record.access_end_date ?? null,
+      extension_days: record.extension_days ?? 0,
+      extension_until: record.extension_until ?? null,
+      extension_reason: record.extension_reason ?? null,
+    })
+  );
   return {
     username: merged.username || record.username,
     name: merged.full_name || merged.username || record.username,
     role: resolvedRole,
+    email: merged.email ?? null,
+    manager_id: merged.manager_id ?? null,
+    manager_username: merged.manager_username ?? null,
     user_type: merged.user_type,
     company_name: merged.company_name ?? null,
     access_start_date: merged.access_start_date ?? null,
@@ -66,6 +80,7 @@ const FALLBACK_ACCOUNTS: Array<UserSession & { password: string }> = [
   { username: 'admin', password: 'admin', name: 'Dylan', role: 'admin' },
   { username: 'admin.test', password: 'admin', name: 'Admin Connecteo', role: 'admin' },
   { username: 'formateur', password: 'formateur', name: 'Formateur Connecteo', role: 'formateur' },
+  { username: 'manager', password: 'manager', name: 'Manager Connecteo', role: 'manager' },
   { username: 'test1', password: 'pass1', name: 'Test 1', role: 'apprenant' },
   { username: 'test', password: 'pass1', name: 'Test 1', role: 'apprenant' },
   { username: 'test2', password: 'pass2', name: 'Test 2', role: 'apprenant' },

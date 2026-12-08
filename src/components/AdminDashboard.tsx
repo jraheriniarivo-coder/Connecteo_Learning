@@ -67,6 +67,12 @@ import {
   parseDurationHours,
   type AppLanguage,
 } from '../lib/i18n';
+import { getAvailableThemes, THEME_COLOR_PALETTE } from '../lib/customThemes';
+import {
+  getManagerCandidates,
+  isLearnerAssignedToManager,
+  resolveManagerLabel,
+} from '../lib/managerWorkflow';
 
 export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats' | 'extractions';
 
@@ -76,6 +82,7 @@ interface AdminDashboardProps {
   onChangeGlobalSegment?: (segment: 'overview' | 'interne' | 'externe') => void;
   userName: string;
   userRole: UserRole;
+  currentUserUsername?: string;
   lang: AppLanguage;
   courses: Course[];
   groups: EnrollmentGroup[];
@@ -93,9 +100,6 @@ interface AdminDashboardProps {
   onDeleteAllProfiles: () => Promise<void>;
   onRefreshData: () => Promise<void>;
 }
-
-const THEMES = ['Management', 'Communication', 'Commerciale', 'Relation client', 'Soft skills'];
-const THEME_COLORS = ['#00afa9', '#096475', '#ffa900', '#7200a9', '#8bbec0'];
 
 const COURSE_ART_STYLES = [
   'bg-gradient-to-br from-[#d8f5ef] to-[#8adbd0] text-[#087d78]',
@@ -116,6 +120,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onChangeGlobalSegment,
   userName,
   userRole,
+  currentUserUsername,
   lang,
   courses,
   groups,
@@ -135,6 +140,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 }) => {
   const t = APP_STRINGS[lang];
   const isTrainer = userRole === 'formateur';
+  const isManager = userRole === 'manager';
+
+  const myManagerProfile = useMemo(() => {
+    if (!isManager) return null;
+    return (
+      profiles.find((p) => currentUserUsername && p.username === currentUserUsername) || null
+    );
+  }, [isManager, profiles, currentUserUsername]);
+
+  const scopedProfiles = useMemo(() => {
+    if (!isManager) return profiles;
+    return profiles.filter((p) =>
+      isLearnerAssignedToManager(p, myManagerProfile, currentUserUsername)
+    );
+  }, [isManager, profiles, myManagerProfile, currentUserUsername]);
+
+  const scopedMemberKeys = useMemo(() => {
+    const keys = new Set<string>();
+    scopedProfiles.forEach((p) => {
+      if (p.id) keys.add(p.id);
+      if (p.username) keys.add(p.username);
+    });
+    return keys;
+  }, [scopedProfiles]);
+
+  const scopedGroups = useMemo(() => {
+    if (!isManager) return groups;
+    return groups
+      .map((g) => ({
+        ...g,
+        participants: g.participants.filter((part) => scopedMemberKeys.has(part.user_id)),
+      }))
+      .filter((g) => g.participants.length > 0);
+  }, [isManager, groups, scopedMemberKeys]);
+
+  const scopedProgressList = useMemo(() => {
+    if (!isManager) return progressList;
+    return progressList.filter((r) => scopedMemberKeys.has(r.user_id));
+  }, [isManager, progressList, scopedMemberKeys]);
+
+  const availableThemes = useMemo(() => getAvailableThemes(courses), [courses]);
+  const managerCandidates = useMemo(() => getManagerCandidates(profiles), [profiles]);
 
   // Course filters
   const [filterTheme, setFilterTheme] = useState('');
@@ -189,18 +236,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Derived Global KPIs
   const activeLearnersCount = useMemo(
-    () => profiles.filter((p) => (p.role || 'apprenant').toLowerCase() !== 'admin').length,
-    [profiles]
+    () =>
+      scopedProfiles.filter((p) => (p.role || 'apprenant').toLowerCase() !== 'admin')
+        .length,
+    [scopedProfiles]
   );
 
   const totalTargeted = useMemo(
-    () => groups.reduce((acc, g) => acc + g.participants.length, 0),
-    [groups]
+    () => scopedGroups.reduce((acc, g) => acc + g.participants.length, 0),
+    [scopedGroups]
   );
 
   const totalCompleted = useMemo(
-    () => progressList.filter((p) => p.completed).length,
-    [progressList]
+    () => scopedProgressList.filter((p) => p.completed).length,
+    [scopedProgressList]
   );
 
   const avgCompletion = useMemo(() => {
@@ -211,37 +260,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [totalTargeted, totalCompleted]);
 
   const globalAvgScore = useMemo(() => {
-    const scored = progressList.filter(
+    const scored = scopedProgressList.filter(
       (p) => p.completed && typeof p.score === 'number'
     );
     if (scored.length === 0) return null;
     const sum = scored.reduce((acc, p) => acc + Number(p.score || 0), 0);
     return Math.round(sum / scored.length);
-  }, [progressList]);
+  }, [scopedProgressList]);
 
   const validatedHours = useMemo(() => {
-    const sum = progressList
+    const sum = scopedProgressList
       .filter((p) => p.completed)
       .reduce((acc, p) => {
         const course = courses.find((c) => c.id === p.course_id);
         return acc + parseDurationHours(course?.duree);
       }, 0);
     return Math.round(sum * 10) / 10;
-  }, [progressList, courses]);
+  }, [scopedProgressList, courses]);
 
   const themeBreakdown = useMemo(() => {
     const total = courses.length || 1;
     let offset = 0;
-    return THEMES.map((themeName, idx) => {
+    return availableThemes.map((themeName, idx) => {
       const themeCourses = courses.filter((c) => c.theme === themeName);
       const count = themeCourses.length;
       const pct = (count / total) * 100;
 
       const courseIds = new Set(themeCourses.map((c) => c.id));
-      const targeted = groups
+      const targeted = scopedGroups
         .filter((g) => courseIds.has(g.coursId))
         .reduce((s, g) => s + g.participants.length, 0);
-      const completed = progressList.filter(
+      const completed = scopedProgressList.filter(
         (p) => courseIds.has(p.course_id) && p.completed
       ).length;
       const masteryPct =
@@ -256,7 +305,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         count,
         pct,
         offset,
-        color: THEME_COLORS[idx],
+        color: THEME_COLOR_PALETTE[idx % THEME_COLOR_PALETTE.length],
         targeted,
         completed,
         masteryPct,
@@ -264,7 +313,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       offset += pct;
       return item;
     });
-  }, [courses, groups, progressList]);
+  }, [courses, availableThemes, scopedGroups, scopedProgressList]);
 
   const visibilityRows = useMemo(() => {
     return Object.entries(VISIBILITY_LABELS)
@@ -273,10 +322,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           (c) => (c.visibility_mode || 'assigned_only') === mode
         );
         const courseIds = new Set(modeCourses.map((c) => c.id));
-        const targeted = groups
+        const targeted = scopedGroups
           .filter((g) => courseIds.has(g.coursId))
           .reduce((sum, g) => sum + g.participants.length, 0);
-        const completed = progressList.filter(
+        const completed = scopedProgressList.filter(
           (p) => courseIds.has(p.course_id) && p.completed
         ).length;
         const rate =
@@ -288,12 +337,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return { mode, label, count: modeCourses.length, targeted, completed, rate };
       })
       .filter((r) => r.count > 0);
-  }, [courses, groups, progressList]);
+  }, [courses, scopedGroups, scopedProgressList]);
 
   // Activité récente consolidée pour le tableau du Tableau de bord
   const recentActivityRows = useMemo(() => {
-    return progressList.slice(0, 6).map((r, idx) => {
-      const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
+    return scopedProgressList.slice(0, 6).map((r, idx) => {
+      const prof = scopedProfiles.find(
+        (p) => p.id === r.user_id || p.username === r.user_id
+      );
       const course = courses.find((c) => c.id === r.course_id);
       const deadline = course?.deadline ? new Date(course.deadline) : null;
       const isLate = !r.completed && deadline && deadline < new Date();
@@ -306,12 +357,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         score: r.score ?? null,
       };
     });
-  }, [progressList, profiles, courses]);
+  }, [scopedProgressList, scopedProfiles, courses]);
 
   // Filtered Courses
   const uniqueThemes = useMemo(
-    () => Array.from(new Set(courses.map((c) => c.theme).filter(Boolean))).sort(),
-    [courses]
+    () => availableThemes,
+    [availableThemes]
   );
   const uniqueTitles = useMemo(
     () => Array.from(new Set(courses.map((c) => c.title).filter(Boolean))).sort(),
@@ -329,74 +380,86 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (filterNiveau && String(c.niveau) !== filterNiveau) return false;
       if (filterDuree && c.duree !== filterDuree) return false;
       if (filterType && c.type !== filterType) return false;
-      const sessionCount = groups.filter((g) => g.coursId === c.id).length;
+      const sessionCount = scopedGroups.filter((g) => g.coursId === c.id).length;
       if (filterSession === 'with' && sessionCount === 0) return false;
       if (filterSession === 'without' && sessionCount > 0) return false;
       return true;
     });
-  }, [courses, groups, filterTheme, filterTitle, filterNiveau, filterDuree, filterType, filterSession]);
+  }, [courses, scopedGroups, filterTheme, filterTitle, filterNiveau, filterDuree, filterType, filterSession]);
 
   // Filtered Profiles
   const uniqueBus = useMemo(
-    () => Array.from(new Set(profiles.map((p) => p.bu).filter(Boolean) as string[])).sort(),
-    [profiles]
+    () =>
+      Array.from(
+        new Set(scopedProfiles.map((p) => p.bu).filter(Boolean) as string[])
+      ).sort(),
+    [scopedProfiles]
   );
 
   const uniqueCompanies = useMemo(
     () =>
       Array.from(
-        new Set(profiles.map((p) => (p.company_name || '').trim()).filter(Boolean))
+        new Set(scopedProfiles.map((p) => (p.company_name || '').trim()).filter(Boolean))
       ).sort(),
-    [profiles]
+    [scopedProfiles]
   );
 
   const internalLearnersCount = useMemo(
     () =>
-      profiles.filter(
+      scopedProfiles.filter(
         (p) =>
           (p.role || 'apprenant').toLowerCase() !== 'admin' &&
           normalizeUserCategory(p) === 'interne'
       ).length,
-    [profiles]
+    [scopedProfiles]
   );
 
   const externalLearnersCount = useMemo(
     () =>
-      profiles.filter(
+      scopedProfiles.filter(
         (p) =>
           (p.role || 'apprenant').toLowerCase() !== 'admin' &&
           normalizeUserCategory(p) === 'externe'
       ).length,
-    [profiles]
+    [scopedProfiles]
   );
 
   const learnerTimersMap = useMemo(
-    () => buildLearnerTimersMap({ profiles, courses, groups, progressList }),
-    [profiles, courses, groups, progressList]
+    () =>
+      buildLearnerTimersMap({
+        profiles: scopedProfiles,
+        courses,
+        groups: scopedGroups,
+        progressList: scopedProgressList,
+      }),
+    [scopedProfiles, courses, scopedGroups, scopedProgressList]
   );
 
   const extractTimersMap = useMemo(
     () =>
       buildLearnerTimersMap({
-        profiles,
+        profiles: scopedProfiles,
         courses,
-        groups,
-        progressList,
+        groups: scopedGroups,
+        progressList: scopedProgressList,
         monthKey: extractMonth,
       }),
-    [profiles, courses, groups, progressList, extractMonth]
+    [scopedProfiles, courses, scopedGroups, scopedProgressList, extractMonth]
   );
 
   const filteredProfiles = useMemo(() => {
     const q = profileSearch.trim().toLowerCase();
-    return profiles.filter((p) => {
+    return scopedProfiles.filter((p) => {
       const cat = normalizeUserCategory(p);
+      const mgrLabel = resolveManagerLabel(p, profiles);
       const matchText =
         !q ||
         (p.full_name || '').toLowerCase().includes(q) ||
         (p.username || '').toLowerCase().includes(q) ||
+        (p.email || '').toLowerCase().includes(q) ||
         (p.matricule || '').toLowerCase().includes(q) ||
-        (p.company_name || '').toLowerCase().includes(q);
+        (p.company_name || '').toLowerCase().includes(q) ||
+        mgrLabel.toLowerCase().includes(q);
       const matchBu = !profileBu || p.bu === profileBu;
       const matchRole = !profileRole || (p.role || '').toLowerCase() === profileRole;
       const matchCategory = !profileCategory || cat === profileCategory;
@@ -416,6 +479,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return true;
     });
   }, [
+    scopedProfiles,
     profiles,
     profileSearch,
     profileBu,
@@ -433,18 +497,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       (c) => (!c.status || c.status === 'published') && c.visibility_mode === 'mandatory'
     );
 
-    profiles.forEach((p) => {
+    scopedProfiles.forEach((p) => {
       const items: LearnerAssignmentItem[] = [];
       const seenCourseIds = new Set<number>();
 
-      groups.forEach((g) => {
+      scopedGroups.forEach((g) => {
         const inGroup = g.participants.some(
           (part) => part.user_id === p.id || (p.username && part.user_id === p.username)
         );
         if (!inGroup) return;
         const course = courses.find((c) => c.id === g.coursId);
         if (!course) return;
-        const prog = progressList.find(
+        const prog = scopedProgressList.find(
           (r) =>
             r.course_id === course.id &&
             (r.user_id === p.id || (p.username && r.user_id === p.username))
@@ -467,7 +531,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if ((p.role || 'apprenant').toLowerCase() !== 'admin') {
         mandatoryCourses.forEach((mc) => {
           if (seenCourseIds.has(mc.id)) return;
-          const prog = progressList.find(
+          const prog = scopedProgressList.find(
             (r) =>
               r.course_id === mc.id &&
               (r.user_id === p.id || (p.username && r.user_id === p.username))
@@ -491,20 +555,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
 
     return map;
-  }, [profiles, groups, courses, progressList]);
+  }, [scopedProfiles, scopedGroups, courses, scopedProgressList]);
 
   const inspectedProfile = useMemo(
-    () => profiles.find((p) => p.id === inspectedProfileId) || null,
-    [profiles, inspectedProfileId]
+    () => scopedProfiles.find((p) => p.id === inspectedProfileId) || null,
+    [scopedProfiles, inspectedProfileId]
   );
 
   // Noms de groupes uniques pour le filtre Résultats (filtrés par cours si choisi)
   const availableResultGroups = useMemo(() => {
     const relevantGroups = filterResultCourseId
-      ? groups.filter((g) => String(g.coursId) === String(filterResultCourseId))
-      : groups;
+      ? scopedGroups.filter((g) => String(g.coursId) === String(filterResultCourseId))
+      : scopedGroups;
     return Array.from(new Set(relevantGroups.map((g) => g.nom).filter(Boolean))).sort();
-  }, [groups, filterResultCourseId]);
+  }, [scopedGroups, filterResultCourseId]);
 
   interface ResultRow {
     key: string;
@@ -533,16 +597,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const rows: ResultRow[] = [];
 
     if (useRosterMode) {
-      groups.forEach((g) => {
+      scopedGroups.forEach((g) => {
         if (filterResultCourseId && String(g.coursId) !== String(filterResultCourseId)) return;
         if (filterResultGroupName && g.nom !== filterResultGroupName) return;
         const course = courses.find((c) => c.id === g.coursId);
 
         g.participants.forEach((part, idx) => {
-          const prof = profiles.find(
+          const prof = scopedProfiles.find(
             (p) => p.id === part.user_id || p.username === part.user_id
           );
-          const prog = progressList.find(
+          const prog = scopedProgressList.find(
             (r) =>
               r.course_id === g.coursId &&
               (r.user_id === part.user_id ||
@@ -555,7 +619,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             : 'not_started';
           const ext = computeExternalAccessSummary(prof);
           const timeStats = prof
-            ? getLearnerTimeStats(prof, progressList)
+            ? getLearnerTimeStats(prof, scopedProgressList)
             : {
                 totalSeconds: 0,
                 courseSeconds: Number(prog?.time_spent_seconds) || 0,
@@ -589,10 +653,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         });
       });
     } else {
-      progressList.forEach((r, idx) => {
-        const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
+      scopedProgressList.forEach((r, idx) => {
+        const prof = scopedProfiles.find((p) => p.id === r.user_id || p.username === r.user_id);
         const course = courses.find((c) => c.id === r.course_id);
-        const matchingGroups = groups
+        const matchingGroups = scopedGroups
           .filter(
             (g) =>
               g.coursId === r.course_id &&
@@ -606,7 +670,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           .map((g) => g.nom);
         const ext = computeExternalAccessSummary(prof);
         const timeStats = prof
-          ? getLearnerTimeStats(prof, progressList)
+          ? getLearnerTimeStats(prof, scopedProgressList)
           : {
               totalSeconds: Number(r.time_spent_seconds) || 0,
               courseSeconds: Number(r.time_spent_seconds) || 0,
@@ -659,10 +723,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return true;
     });
   }, [
-    groups,
+    scopedGroups,
     courses,
-    profiles,
-    progressList,
+    scopedProfiles,
+    scopedProgressList,
     filterResultCourseId,
     filterResultGroupName,
     filterResultStatus,
@@ -673,7 +737,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const matchedCourseGroupForExport = useMemo(() => {
     if (!filterResultGroupName) return null;
-    const candidates = groups.filter(
+    const candidates = scopedGroups.filter(
       (g) =>
         g.nom === filterResultGroupName &&
         (!filterResultCourseId || String(g.coursId) === String(filterResultCourseId))
@@ -682,7 +746,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const grp = candidates[0];
     const course = courses.find((c) => c.id === grp.coursId);
     return course ? { course, group: grp } : null;
-  }, [groups, courses, filterResultCourseId, filterResultGroupName]);
+  }, [scopedGroups, courses, filterResultCourseId, filterResultGroupName]);
 
   const avgResultScore = useMemo(() => {
     const scored = filteredResults.filter((r) => typeof r.score === 'number');
@@ -693,12 +757,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const learnerOccupationRows = useMemo(() => {
     const q = filterResultSearch.trim().toLowerCase();
-    return profiles
+    return scopedProfiles
       .filter((p) => (p.role || 'apprenant').toLowerCase() !== 'admin')
       .map((p) => {
         const ext = computeExternalAccessSummary(p);
-        const ts = getLearnerTimeStats(p, progressList);
-        const pProg = progressList.filter(
+        const ts = getLearnerTimeStats(p, scopedProgressList);
+        const pProg = scopedProgressList.filter(
           (r) => r.user_id === p.id || (p.username && r.user_id === p.username)
         );
         const completedList = pProg.filter((r) => r.completed);
@@ -747,7 +811,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (b.totalSeconds !== a.totalSeconds) return b.totalSeconds - a.totalSeconds;
         return a.learnerName.localeCompare(b.learnerName);
       });
-  }, [profiles, progressList, filterResultBu, filterResultCategory, filterResultSearch]);
+  }, [scopedProfiles, scopedProgressList, filterResultBu, filterResultCategory, filterResultSearch]);
 
   const totalOccupationSeconds = useMemo(
     () => learnerOccupationRows.reduce((sum, r) => sum + r.totalSeconds, 0),
@@ -771,23 +835,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Données consolidées pour l'extraction Excel des réalisations
   const availableExtractGroups = useMemo(() => {
     const relevantGroups = extractCourseId
-      ? groups.filter((g) => String(g.coursId) === String(extractCourseId))
-      : groups;
+      ? scopedGroups.filter((g) => String(g.coursId) === String(extractCourseId))
+      : scopedGroups;
     return Array.from(new Set(relevantGroups.map((g) => g.nom).filter(Boolean))).sort();
-  }, [groups, extractCourseId]);
+  }, [scopedGroups, extractCourseId]);
 
   const extractionAchievementRows = useMemo<AchievementExportRow[]>(() => {
     const rows: AchievementExportRow[] = [];
     const seenKeys = new Set<string>();
 
     // 1. Toutes les affectations de groupes (terminées, en cours ou non commencées)
-    groups.forEach((g) => {
+    scopedGroups.forEach((g) => {
       const course = courses.find((c) => c.id === g.coursId);
       g.participants.forEach((part) => {
-        const prof = profiles.find(
+        const prof = scopedProfiles.find(
           (p) => p.id === part.user_id || p.username === part.user_id
         );
-        const prog = progressList.find(
+        const prog = scopedProgressList.find(
           (r) =>
             r.course_id === g.coursId &&
             (r.user_id === part.user_id ||
@@ -800,7 +864,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         seenKeys.add(dedupKey);
         const ext = computeExternalAccessSummary(prof);
         const timeStats = prof
-          ? getLearnerTimeStats(prof, progressList)
+          ? getLearnerTimeStats(prof, scopedProgressList)
           : { totalSeconds: 0, courseSeconds: 0, byCourseSeconds: {} as Record<number, number> };
         const courseSec = Math.max(
           Number(prog?.time_spent_seconds) || 0,
@@ -845,8 +909,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
 
     // 2. Réalisations libres ou obligatoires hors groupe
-    progressList.forEach((r) => {
-      const prof = profiles.find((p) => p.id === r.user_id || p.username === r.user_id);
+    scopedProgressList.forEach((r) => {
+      const prof = scopedProfiles.find((p) => p.id === r.user_id || p.username === r.user_id);
       const uid = prof?.id || r.user_id;
       const alreadyInGroups = rows.some(
         (existing) => existing.learnerId === uid && existing.courseId === r.course_id
@@ -855,7 +919,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const course = courses.find((c) => c.id === r.course_id);
       const ext = computeExternalAccessSummary(prof);
       const timeStats = prof
-        ? getLearnerTimeStats(prof, progressList)
+        ? getLearnerTimeStats(prof, scopedProgressList)
         : {
             totalSeconds: Number(r.time_spent_seconds) || 0,
             courseSeconds: Number(r.time_spent_seconds) || 0,
@@ -910,10 +974,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return true;
     });
   }, [
-    groups,
+    scopedGroups,
     courses,
-    profiles,
-    progressList,
+    scopedProfiles,
+    scopedProgressList,
     extractCourseId,
     extractGroupName,
     extractBu,
@@ -922,8 +986,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   ]);
 
   const learnerProfilesOnly = useMemo(
-    () => profiles.filter((p) => (p.role || 'apprenant').toLowerCase() === 'apprenant'),
-    [profiles]
+    () =>
+      scopedProfiles.filter((p) => (p.role || 'apprenant').toLowerCase() === 'apprenant'),
+    [scopedProfiles]
   );
 
   const handleDownloadUsersTemplateCsv = () => {
@@ -931,10 +996,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       [
         'full_name',
         'username',
+        'email',
         'matricule',
         'bu',
         'fonction',
         'role',
+        'manager_username',
         'user_type',
         'company_name',
         'access_start_date',
@@ -946,10 +1013,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       [
         'Marie Dupont',
         'm.dupont',
+        'marie.dupont@connecteo.fr',
         'EMP-1042',
         'Commercial',
         'Conseiller',
         'apprenant',
+        'manager',
         'interne',
         '',
         '',
@@ -961,10 +1030,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       [
         'Luc Martin',
         'l.martin',
+        'luc.martin@groupehorizon.fr',
         'EXT-201',
         'Relation Client',
         'Superviseur',
         'apprenant',
+        '',
         'externe',
         'Groupe Horizon',
         '2026-04-01',
@@ -1084,8 +1155,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       exportCourseGroupCsv({
         course: matchedCourseGroupForExport.course,
         group: matchedCourseGroupForExport.group,
-        profiles,
-        progressList,
+        profiles: scopedProfiles,
+        progressList: scopedProgressList,
       });
       return;
     }
@@ -1137,10 +1208,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleExportExcelAchievements = (customRows?: AchievementExportRow[], summary?: string) => {
     exportAchievementsExcel({
-      profiles,
+      profiles: scopedProfiles,
       courses,
-      groups,
-      progressList,
+      groups: scopedGroups,
+      progressList: scopedProgressList,
       achievementRows: customRows || extractionAchievementRows,
       monthKey: extractMonth,
       filterSummary: summary,
@@ -1155,7 +1226,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     const mapped: AchievementExportRow[] = filteredResults.map((r) => {
       const course = courses.find((c) => c.id === r.courseId);
-      const prof = profiles.find((p) => p.id === r.userId || p.username === r.userId);
+      const prof = scopedProfiles.find((p) => p.id === r.userId || p.username === r.userId);
       const ext = computeExternalAccessSummary(prof);
       return {
         learnerId: prof?.id || r.userId,
@@ -1207,7 +1278,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1.5">
-                {isTrainer ? t.trainerSpace : t.overview}
+                {isTrainer ? t.trainerSpace : isManager ? t.managerSpace : t.overview}
               </p>
               <h1 className="font-display text-[26px] font-extrabold tracking-tight text-[#172b36] leading-tight">
                 {t.greetingPrefix} {userName}{' '}
@@ -1227,14 +1298,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <FileSpreadsheet className="w-3.5 h-3.5 text-[#087c78]" />
                 <span>{t.exportData}</span>
               </button>
-              <button
-                type="button"
-                onClick={onAddCourse}
-                className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold shadow-xs flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>{t.newCourse}</span>
-              </button>
+              {!isManager && (
+                <button
+                  type="button"
+                  onClick={onAddCourse}
+                  className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold shadow-xs flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t.newCourse}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1288,9 +1361,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <GlobalSegmentAnalytics
               segment="interne"
               courses={courses}
-              groups={groups}
-              profiles={profiles}
-              progressList={progressList}
+              groups={scopedGroups}
+              profiles={scopedProfiles}
+              progressList={scopedProgressList}
               onInspectProfile={(id) => setInspectedProfileId(id)}
               onExtendExternalProfile={(prof) => setExtendingProfile(prof)}
             />
@@ -1298,9 +1371,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <GlobalSegmentAnalytics
               segment="externe"
               courses={courses}
-              groups={groups}
-              profiles={profiles}
-              progressList={progressList}
+              groups={scopedGroups}
+              profiles={scopedProfiles}
+              progressList={scopedProgressList}
               onInspectProfile={(id) => setInspectedProfileId(id)}
               onExtendExternalProfile={(prof) => setExtendingProfile(prof)}
             />
@@ -1385,7 +1458,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
             <div className="xl:col-span-7">
               <ActivityChart
-                progressList={progressList}
+                progressList={scopedProgressList}
                 targetDenominator={Math.max(1, totalTargeted || courses.length)}
                 lang={lang}
               />
@@ -1399,13 +1472,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </h2>
                   <p className="text-xs text-[#71818a] mt-1">{t.themePrioritiesSub}</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('cours')}
-                  className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
-                >
-                  {t.seeAll}
-                </button>
+                {!isManager && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('cours')}
+                    className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    {t.seeAll}
+                  </button>
+                )}
               </div>
 
               <div className="space-y-4">
@@ -1455,13 +1530,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </h2>
                 <p className="text-xs text-[#71818a] mt-1">{t.featuredCoursesSub}</p>
               </div>
-              <button
-                type="button"
-                onClick={() => onNavigateTab('cours')}
-                className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
-              >
-                {t.viewCatalog}
-              </button>
+              {!isManager && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('cours')}
+                  className="text-xs font-bold text-[#078c86] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  {t.viewCatalog}
+                </button>
+              )}
             </div>
 
             {courses.length === 0 ? (
@@ -1471,10 +1548,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {courses.slice(0, 3).map((c, idx) => {
-                  const targeted = groups
+                  const targeted = scopedGroups
                     .filter((g) => g.coursId === c.id)
                     .reduce((s, g) => s + g.participants.length, 0);
-                  const completed = progressList.filter(
+                  const completed = scopedProgressList.filter(
                     (p) => p.course_id === c.id && p.completed
                   ).length;
                   const pct =
@@ -1533,13 +1610,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <span>Aperçu</span>
                               <ArrowRight className="w-3 h-3" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => onAssignCourse(c)}
-                              className="h-8 px-2.5 rounded-md bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] text-[11px] font-bold cursor-pointer transition-colors"
-                            >
-                              Affecter
-                            </button>
+                            {!isManager && (
+                              <button
+                                type="button"
+                                onClick={() => onAssignCourse(c)}
+                                className="h-8 px-2.5 rounded-md bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] text-[11px] font-bold cursor-pointer transition-colors"
+                              >
+                                Affecter
+                              </button>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2029,77 +2108,85 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
-                {isTrainer ? t.trainerSpace : t.workspace}
+                {isTrainer ? t.trainerSpace : isManager ? t.managerSpace : t.workspace}
               </p>
               <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
-                {isTrainer ? 'Gestion des collaborateurs' : 'Gestion des utilisateurs'}
+                {isManager
+                  ? 'Mes apprenants suivis'
+                  : isTrainer
+                  ? 'Gestion des collaborateurs'
+                  : 'Gestion des utilisateurs'}
               </h1>
               <p className="text-xs text-[#71818a] mt-0.5">
-                {isTrainer
+                {isManager
+                  ? 'Consultez la progression, le timer 3h/mois et le temps plateforme de vos apprenants assignés.'
+                  : isTrainer
                   ? 'Ajoutez des collaborateurs (apprenants) et suivez le reste sur leur timer mensuel de 3h/mois.'
                   : 'Créez vos collaborateurs individuellement, importez un CSV ou consultez leur timer 3h/mois et formations assignées.'}
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <input
-                ref={csvInputRef}
-                type="file"
-                accept=".csv"
-                className="hidden"
-                onChange={handleCsvChange}
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingUser(null);
-                  setUserModalOpen(true);
-                }}
-                className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
-              >
-                <UserPlus className="w-4 h-4" />
-                <span>
-                  {isTrainer ? 'Ajouter un collaborateur' : 'Ajouter un utilisateur'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={handleDownloadUsersTemplateCsv}
-                className="h-9 px-3.5 rounded-lg border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#172b36] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <FileDown className="w-4 h-4" />
-                <span>Modèle CSV</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => csvInputRef.current?.click()}
-                className="h-9 px-3.5 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
-              >
-                <Upload className="w-4 h-4" />
-                <span>Importer CSV</span>
-              </button>
-              {!isTrainer && (
-                confirmDeleteAllUsers ? (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await onDeleteAllProfiles();
-                      setConfirmDeleteAllUsers(false);
-                    }}
-                    className="h-9 px-3.5 rounded-lg bg-[#c0392b] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
-                  >
-                    Confirmer la suppression totale
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteAllUsers(true)}
-                    className="h-9 px-3.5 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
-                  >
-                    Tout supprimer
-                  </button>
-                )
-              )}
-            </div>
+            {!isManager && (
+              <div className="flex flex-wrap items-center gap-2.5">
+                <input
+                  ref={csvInputRef}
+                  type="file"
+                  accept=".csv"
+                  className="hidden"
+                  onChange={handleCsvChange}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingUser(null);
+                    setUserModalOpen(true);
+                  }}
+                  className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span>
+                    {isTrainer ? 'Ajouter un collaborateur' : 'Ajouter un utilisateur'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadUsersTemplateCsv}
+                  className="h-9 px-3.5 rounded-lg border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] text-[#172b36] text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <FileDown className="w-4 h-4" />
+                  <span>Modèle CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => csvInputRef.current?.click()}
+                  className="h-9 px-3.5 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Importer CSV</span>
+                </button>
+                {!isTrainer && (
+                  confirmDeleteAllUsers ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await onDeleteAllProfiles();
+                        setConfirmDeleteAllUsers(false);
+                      }}
+                      className="h-9 px-3.5 rounded-lg bg-[#c0392b] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      Confirmer la suppression totale
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteAllUsers(true)}
+                      className="h-9 px-3.5 rounded-lg border border-[#f2d0cd] bg-[#fdf2f2] hover:bg-[#c0392b] hover:text-white text-[#c0392b] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
+                    >
+                      Tout supprimer
+                    </button>
+                  )
+                )}
+              </div>
+            )}
           </div>
 
           {importStatus && (
@@ -2177,6 +2264,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <option value="">Tous les rôles</option>
               <option value="admin">Admin</option>
               <option value="formateur">Formateur</option>
+              <option value="manager">Manager direct</option>
               <option value="apprenant">Apprenant</option>
             </select>
 
@@ -2209,7 +2297,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
 
             <span className="ml-auto text-xs font-bold text-[#087c78] tabular-nums">
-              {filteredProfiles.length} / {profiles.length} utilisateur(s)
+              {filteredProfiles.length} / {scopedProfiles.length} utilisateur(s)
             </span>
           </div>
 
@@ -2242,8 +2330,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       const isHovered = hoveredProfileId === p.id;
                       const timer = learnerTimersMap[p.id];
                       const roleLower = (p.role || 'apprenant').toLowerCase();
-                      const canEditTarget = !isTrainer || roleLower === 'apprenant';
+                      const canEditTarget = !isManager && (!isTrainer || roleLower === 'apprenant');
                       const extSummary = computeExternalAccessSummary(p);
+                      const assignedManagerName = resolveManagerLabel(p, profiles);
 
                       return (
                         <tr
@@ -2259,9 +2348,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <div className="font-bold text-[#172b36]">
                                   {p.full_name || p.username || '—'}
                                 </div>
-                                {p.matricule && (
+                                {(p.matricule || p.email) && (
                                   <div className="text-[10px] font-mono-tabular text-[#71818a]">
-                                    {p.matricule}
+                                    {[p.matricule, p.email].filter(Boolean).join(' · ')}
                                   </div>
                                 )}
                               </div>
@@ -2301,10 +2390,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {p.username || '—'}
                           </td>
                           <td className="py-3 px-4 text-[#5d6c71]">
-                            {[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}
+                            <div>{[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}</div>
+                            {assignedManagerName && (
+                              <div className="text-[10px] text-[#087c78] font-semibold mt-0.5">
+                                Manager : {assignedManagerName}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 capitalize text-[#5d6c71]">
-                            {p.role || 'apprenant'}
+                            {roleLower === 'manager' ? 'Manager direct' : p.role || 'apprenant'}
                           </td>
                           <td className="py-3 px-4 min-w-[180px]">
                             {roleLower === 'admin' ? (
@@ -2455,11 +2549,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </div>
                             ) : (
                               <span
-                                title="Seul un administrateur peut modifier ce rôle"
+                                title={
+                                  isManager
+                                    ? 'Visibilité lecture seule sur votre équipe assignée'
+                                    : 'Seul un administrateur peut modifier ce rôle'
+                                }
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#f4f7f8] text-[#71818a] text-[11px] font-semibold"
                               >
                                 <Lock className="w-3 h-3" />
-                                <span>Protégé</span>
+                                <span>{isManager ? 'Lecture équipe' : 'Protégé'}</span>
                               </span>
                             )}
                           </td>
@@ -2480,7 +2578,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
-                {t.workspace}
+                {isTrainer ? t.trainerSpace : isManager ? t.managerSpace : t.workspace}
               </p>
               <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
                 Résultats &amp; Temps d&apos;occupation
@@ -2962,7 +3060,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
-                {isTrainer ? t.trainerSpace : t.workspace}
+                {isTrainer ? t.trainerSpace : isManager ? t.managerSpace : t.workspace}
               </p>
               <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
                 Extractions Excel des réalisations
@@ -3329,6 +3427,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         open={userModalOpen}
         editingUser={editingUser}
         currentUserRole={userRole}
+        managerCandidates={managerCandidates}
         onClose={() => {
           setUserModalOpen(false);
           setEditingUser(null);
@@ -3346,6 +3445,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         profile={inspectedProfile}
         items={inspectedProfile ? learnerAssignmentsMap[inspectedProfile.id] || [] : []}
         monthlyTimer={inspectedProfile ? learnerTimersMap[inspectedProfile.id] : undefined}
+        managerName={inspectedProfile ? resolveManagerLabel(inspectedProfile, profiles) : undefined}
         onClose={() => setInspectedProfileId(null)}
         onExtendAccess={(prof) => setExtendingProfile(prof)}
       />

@@ -23,6 +23,7 @@ interface LearnerProfileDrawerProps {
   profile: Profile | null;
   items: LearnerAssignmentItem[];
   monthlyTimer?: LearnerMonthlyTimer;
+  managerName?: string;
   onClose: () => void;
   onExtendAccess?: (profile: Profile) => void;
 }
@@ -31,6 +32,7 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
   profile,
   items,
   monthlyTimer,
+  managerName,
   onClose,
   onExtendAccess,
 }) => {
@@ -64,9 +66,11 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
                 accessSummary.userType === 'externe' ? 'Externe' : 'Interne',
                 accessSummary.companyName || null,
                 profile.username ? `@${profile.username}` : null,
+                profile.email || null,
                 profile.matricule ? `Matricule ${profile.matricule}` : null,
                 profile.bu,
                 profile.fonction,
+                managerName ? `Manager : ${managerName}` : null,
               ]
                 .filter(Boolean)
                 .join(' · ')}

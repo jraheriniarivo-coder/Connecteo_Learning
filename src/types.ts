@@ -1,4 +1,4 @@
-export type UserRole = 'admin' | 'formateur' | 'apprenant';
+export type UserRole = 'admin' | 'formateur' | 'manager' | 'apprenant';
 export type UserCategory = 'interne' | 'externe';
 
 export type InteractiveFormat = 'slides' | 'tabs' | 'accordion';
@@ -8,6 +8,9 @@ export interface UserSession {
   username: string;
   name: string;
   role: UserRole;
+  email?: string | null;
+  manager_id?: string | null;
+  manager_username?: string | null;
   user_type?: UserCategory;
   company_name?: string | null;
   access_start_date?: string | null;
@@ -19,12 +22,7 @@ export interface UserSession {
   last_active_at?: string | null;
 }
 
-export type CourseTheme =
-  | 'Management'
-  | 'Communication'
-  | 'Commerciale'
-  | 'Relation client'
-  | 'Soft skills';
+export type CourseTheme = string;
 
 export type CourseType = 'obligatoire' | 'information';
 
@@ -35,6 +33,16 @@ export type VisibilityMode =
   | 'auto_enrollment_with_validation'
   | 'unlock_by_progression'
   | 'mandatory';
+
+export interface CourseNotificationSettings {
+  requireManagerValidation: boolean;
+  requireTrainerValidation: boolean;
+  notifyInApp: boolean;
+  notifyByEmail: boolean;
+  notifyByWebhook: boolean;
+  webhookUrl?: string;
+  extraEmails?: string;
+}
 
 export interface QuizQuestion {
   type: 'qcm_single' | 'qcm_multiple' | 'text';
@@ -69,6 +77,7 @@ export interface Course {
   availability_date?: string | null;
   deadline?: string | null;
   prerequisite_course_id?: number | null;
+  notification_settings?: CourseNotificationSettings | null;
   html_content?: string | null;
   external_url?: string | null;
   assigned?: boolean;
@@ -81,10 +90,13 @@ export interface Profile {
   id: string;
   username: string;
   full_name?: string;
+  email?: string | null;
   matricule?: string;
   bu?: string;
   fonction?: string;
   role?: string;
+  manager_id?: string | null;
+  manager_username?: string | null;
   user_type?: UserCategory;
   company_name?: string | null;
   access_start_date?: string | null;
@@ -113,6 +125,8 @@ export interface EnrollmentGroup {
   participants: GroupParticipant[];
 }
 
+export type ValidationDecisionStatus = 'pending' | 'approved' | 'rejected' | 'skipped';
+
 export interface EnrollmentRequest {
   id: number;
   user_id: string;
@@ -120,15 +134,27 @@ export interface EnrollmentRequest {
   reason: string;
   status: string;
   created_at: string;
+  manager_id?: string | null;
+  manager_username?: string | null;
+  manager_name?: string | null;
+  manager_status?: ValidationDecisionStatus;
+  trainer_status?: ValidationDecisionStatus;
+  notification_channel?: string | null;
   profiles?: {
     full_name?: string;
+    username?: string;
     matricule?: string;
     bu?: string;
     fonction?: string;
+    email?: string | null;
+    manager_id?: string | null;
+    manager_username?: string | null;
   } | null;
   courses?: {
     title?: string;
     duree?: string;
+    visibility_mode?: VisibilityMode;
+    notification_settings?: CourseNotificationSettings | null;
   } | null;
 }
 

@@ -66,10 +66,20 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
 }) => {
   const t = APP_STRINGS[lang];
   const initials = getInitials(user.name);
-  const canManage = user.role === 'admin' || user.role === 'formateur';
-  const managementSpaceLabel = user.role === 'formateur' ? t.trainerSpace : t.adminSpace;
+  const canManage =
+    user.role === 'admin' || user.role === 'formateur' || user.role === 'manager';
+  const managementSpaceLabel =
+    user.role === 'formateur'
+      ? t.trainerSpace
+      : user.role === 'manager'
+      ? t.managerSpace
+      : t.adminSpace;
   const switchToManagementLabel =
-    user.role === 'formateur' ? t.switchToTrainer : t.switchToAdmin;
+    user.role === 'formateur'
+      ? t.switchToTrainer
+      : user.role === 'manager'
+      ? t.switchToManager
+      : t.switchToAdmin;
 
   const sidebarBody = (
     <div className="h-full flex flex-col bg-white border-r border-[#e5ecee] px-4 pt-6 pb-4">
