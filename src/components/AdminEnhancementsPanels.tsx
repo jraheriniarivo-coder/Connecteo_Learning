@@ -55,6 +55,7 @@ export const DeadlineAlertsBanner: React.FC<{
   progressList: ProgressRecord[];
   senderName: string;
   onInspectProfile: (profileId: string) => void;
+  standalonePage?: boolean;
 }> = ({
   profiles,
   courses,
@@ -62,8 +63,12 @@ export const DeadlineAlertsBanner: React.FC<{
   progressList,
   senderName,
   onInspectProfile,
+  standalonePage = false,
 }) => {
   const [expanded, setExpanded] = useState(false);
+  const [severityFilter, setSeverityFilter] = useState<'all' | 'expired' | 'urgent_3d' | 'warning_7d'>('all');
+  const [search, setSearch] = useState('');
+
   const alerts = useMemo(
     () =>
       collectDeadlineAndExpiryAlerts({
@@ -75,17 +80,35 @@ export const DeadlineAlertsBanner: React.FC<{
     [profiles, courses, groups, progressList]
   );
 
-  if (alerts.length === 0) return null;
-
   const expiredCount = alerts.filter((a) => a.severity === 'expired').length;
   const urgentCount = alerts.filter((a) => a.severity === 'urgent_3d').length;
-  const visible = expanded ? alerts : alerts.slice(0, 4);
+  const warningCount = alerts.length - expiredCount - urgentCount;
+
+  const filteredAlerts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return alerts.filter((a) => {
+      if (severityFilter !== 'all' && a.severity !== severityFilter) return false;
+      if (
+        q &&
+        !a.learnerName.toLowerCase().includes(q) &&
+        !a.companyOrBu.toLowerCase().includes(q) &&
+        !a.label.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [alerts, severityFilter, search]);
+
+  if (!standalonePage && alerts.length === 0) return null;
+
+  const visible = standalonePage || expanded ? filteredAlerts : filteredAlerts.slice(0, 4);
 
   return (
-    <div className="bg-white border border-[#f2d6ae] rounded-xl p-4 sm:p-5 space-y-3 shadow-xs">
+    <div className="bg-white border border-[#e5ecee] rounded-xl p-4 sm:p-5 space-y-4 shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <span className="w-8 h-8 rounded-lg bg-[#fff4e3] text-[#b86b00] flex items-center justify-center shrink-0">
+          <span className="w-9 h-9 rounded-lg bg-[#fff4e3] text-[#b86b00] flex items-center justify-center shrink-0">
             <AlertTriangle className="w-4 h-4" />
           </span>
           <div>
@@ -94,11 +117,11 @@ export const DeadlineAlertsBanner: React.FC<{
             </h3>
             <p className="text-xs text-[#64767e]">
               {expiredCount} dépassée(s) · {urgentCount} urgente(s) ≤ 3 jours ·{' '}
-              {alerts.length - expiredCount - urgentCount} sous 7 jours
+              {warningCount} sous 7 jours
             </p>
           </div>
         </div>
-        {alerts.length > 4 && (
+        {!standalonePage && alerts.length > 4 && (
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
@@ -109,65 +132,109 @@ export const DeadlineAlertsBanner: React.FC<{
         )}
       </div>
 
-      <div className="divide-y divide-[#f2f4f5]">
-        {visible.map((al) => {
-          const badgeClass =
-            al.severity === 'expired'
-              ? 'bg-[#fdecec] text-[#b81d24] border-[#f4c6c8]'
-              : al.severity === 'urgent_3d'
-              ? 'bg-[#fff2e2] text-[#b45309] border-[#f6d5a9]'
-              : 'bg-[#fef9e7] text-[#8a6500] border-[#f0e0a4]';
-
-          const outlookHref = buildOutlook365ReminderHref({
-            learnerEmail: al.email,
-            learnerName: al.learnerName,
-            courseTitle: al.courseTitle,
-            deadlineDate: al.deadlineDate,
-            daysLeft: al.daysLeft,
-            senderName,
-          });
-
-          return (
-            <div
-              key={al.id}
-              className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
-            >
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onInspectProfile(al.profile.id)}
-                    className="font-bold text-[#172b36] hover:text-[#087c78] cursor-pointer"
-                  >
-                    {al.learnerName}
-                  </button>
-                  <span className="text-[11px] text-[#71818a]">· {al.companyOrBu}</span>
-                  <span
-                    className={`px-2 py-0.5 rounded border text-[10px] font-bold ${badgeClass}`}
-                  >
-                    {al.severity === 'expired'
-                      ? 'Expiré / En retard'
-                      : al.severity === 'urgent_3d'
-                      ? 'Urgent ≤ 3j'
-                      : 'Sous 7 jours'}
-                  </span>
-                </div>
-                <p className="text-[11px] text-[#4b626d] truncate">{al.label}</p>
-              </div>
-
-              <a
-                href={outlookHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="h-8 px-3 rounded-lg border border-[#cde6e4] bg-[#eef9f8] hover:bg-[#dff4f2] text-[#087c78] text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0"
+      {standalonePage && (
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#eef3f4]">
+            {(
+              [
+                { id: 'all', label: `Toutes (${alerts.length})` },
+                { id: 'expired', label: `Expirées / En retard (${expiredCount})` },
+                { id: 'urgent_3d', label: `Urgent ≤ 3j (${urgentCount})` },
+                { id: 'warning_7d', label: `Sous 7 jours (${warningCount})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSeverityFilter(tab.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  severityFilter === tab.id
+                    ? 'bg-white text-[#087c78] shadow-xs'
+                    : 'text-[#5d6c71] hover:text-[#172b36]'
+                }`}
               >
-                <Mail className="w-3.5 h-3.5" />
-                <span>Relancer Outlook 365</span>
-              </a>
-            </div>
-          );
-        })}
-      </div>
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filtrer par apprenant, société, cours..."
+            className="h-9 px-3 rounded-lg border border-[#dce7e9] bg-[#f8fbfb] text-xs w-full sm:w-64 focus:outline-none focus:bg-white focus:border-[#00afa9]"
+          />
+        </div>
+      )}
+
+      {visible.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-[#dce7e9] p-8 text-center text-xs text-[#71818a]">
+          {alerts.length === 0
+            ? 'Aucune alerte d’échéance ou d’accès expirant détectée pour le moment.'
+            : 'Aucune alerte ne correspond à ce filtre.'}
+        </div>
+      ) : (
+        <div className="divide-y divide-[#f2f4f5]">
+          {visible.map((al) => {
+            const badgeClass =
+              al.severity === 'expired'
+                ? 'bg-[#fdecec] text-[#b81d24] border-[#f4c6c8]'
+                : al.severity === 'urgent_3d'
+                ? 'bg-[#fff2e2] text-[#b45309] border-[#f6d5a9]'
+                : 'bg-[#fef9e7] text-[#8a6500] border-[#f0e0a4]';
+
+            const outlookHref = buildOutlook365ReminderHref({
+              learnerEmail: al.email,
+              learnerName: al.learnerName,
+              courseTitle: al.courseTitle,
+              deadlineDate: al.deadlineDate,
+              daysLeft: al.daysLeft,
+              senderName,
+            });
+
+            return (
+              <div
+                key={al.id}
+                className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onInspectProfile(al.profile.id)}
+                      className="font-bold text-[#172b36] hover:text-[#087c78] cursor-pointer"
+                    >
+                      {al.learnerName}
+                    </button>
+                    <span className="text-[11px] text-[#71818a]">· {al.companyOrBu}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded border text-[10px] font-bold ${badgeClass}`}
+                    >
+                      {al.severity === 'expired'
+                        ? 'Expiré / En retard'
+                        : al.severity === 'urgent_3d'
+                        ? 'Urgent ≤ 3j'
+                        : 'Sous 7 jours'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#4b626d] truncate">{al.label}</p>
+                </div>
+
+                <a
+                  href={outlookHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="h-8 px-3 rounded-lg border border-[#cde6e4] bg-[#eef9f8] hover:bg-[#dff4f2] text-[#087c78] text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>Relancer Outlook 365</span>
+                </a>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

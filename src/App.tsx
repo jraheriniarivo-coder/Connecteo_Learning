@@ -3,19 +3,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Course,
+  CourseEvaluation,
   EnrollmentGroup,
   EnrollmentRequest,
+  LearningPath,
   Profile,
   ProgressRecord,
   UserSession,
 } from './types';
 import {
   ensureUserProfile,
+  fetchCourseEvaluationsResilient,
   fetchCoursesLightweight,
   fetchGlobalThemeSetting,
+  fetchLearningPathsResilient,
   fetchProfilesLightweight,
   formatSupabaseError,
   hydrateCourseFullContent,
@@ -69,6 +73,11 @@ import {
 } from './lib/platformThemes';
 import { ThemeOverlay } from './components/ThemeOverlay';
 import { ThemeSelectorModal } from './components/ThemeSelectorModal';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
+import {
+  collectDeadlineAndExpiryAlerts,
+  mergeCourseWithQuizSettings,
+} from './lib/lmsEnhancements';
 
 const AdminDashboard = lazy(() =>
   import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
@@ -116,6 +125,9 @@ export default function App() {
   const [userPendingRequests, setUserPendingRequests] = useState<number[]>([]);
   const [learnerProgress, setLearnerProgress] = useState<ProgressRecord[]>([]);
   const [pendingRequests, setPendingRequests] = useState<EnrollmentRequest[]>([]);
+  const [learningPaths, setLearningPaths] = useState<LearningPath[]>([]);
+  const [evaluations, setEvaluations] = useState<CourseEvaluation[]>([]);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
 
   const [loadingData, setLoadingData] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
@@ -195,10 +207,12 @@ export default function App() {
         if (isLearnerOnly) {
           // Mode haute concurrence (500+ apprenants simultanés) :
           // Chaque apprenant ne charge QUE les métadonnées légères des cours et SES propres lignes.
-          const [coursesRes, ensuredRes] = await Promise.all([
+          const [coursesRes, ensuredRes, pathsRes] = await Promise.all([
             fetchCoursesLightweight(),
             ensureUserProfile(activeUser),
+            fetchLearningPathsResilient(),
           ]);
+          setLearningPaths(pathsRes);
 
           const firstError =
             coursesRes.error || (ensuredRes.error ? { message: ensuredRes.error } : null);
@@ -216,7 +230,7 @@ export default function App() {
           }
 
           const loadedCourses: Course[] = (coursesRes.data || []).map((c) =>
-            mergeCourseWithNotificationSettings(c)
+            mergeCourseWithQuizSettings(mergeCourseWithNotificationSettings(c))
           );
 
           const rawProfile = ensuredRes.profile as Profile | null;
@@ -344,15 +358,20 @@ export default function App() {
         }
 
         // Mode Gestion (Admin / Formateur / Manager) : colonnes allégées sans blobs HTML/vidéos ni mots de passe
-        const [coursesRes, enrollmentsRes, profilesRes, progressRes] = await Promise.all([
-          fetchCoursesLightweight(),
-          supabaseClient.from('enrollments').select(`
-            id, user_id, course_id, groupe, date_debut, date_fin,
-            profiles:user_id (full_name, matricule, bu, fonction)
-          `),
-          fetchProfilesLightweight(),
-          supabaseClient.from('progress').select('*').order('completed_at', { ascending: false }),
-        ]);
+        const [coursesRes, enrollmentsRes, profilesRes, progressRes, pathsRes, evalsRes] =
+          await Promise.all([
+            fetchCoursesLightweight(),
+            supabaseClient.from('enrollments').select(`
+              id, user_id, course_id, groupe, date_debut, date_fin,
+              profiles:user_id (full_name, matricule, bu, fonction)
+            `),
+            fetchProfilesLightweight(),
+            supabaseClient.from('progress').select('*').order('completed_at', { ascending: false }),
+            fetchLearningPathsResilient(),
+            fetchCourseEvaluationsResilient(),
+          ]);
+        setLearningPaths(pathsRes);
+        setEvaluations(evalsRes);
 
         const firstError =
           coursesRes.error || enrollmentsRes.error || profilesRes.error || progressRes.error;
@@ -370,7 +389,7 @@ export default function App() {
         }
 
         const loadedCourses: Course[] = (coursesRes.data || []).map((c) =>
-          mergeCourseWithNotificationSettings(c)
+          mergeCourseWithQuizSettings(mergeCourseWithNotificationSettings(c))
         );
         const loadedProfiles: Profile[] = (
           (profilesRes.data as unknown as Profile[] | null) || []
@@ -788,7 +807,7 @@ export default function App() {
   const openCourseForPlay = async (course: Course, previewOnly: boolean) => {
     setHydratingCourseId(course.id);
     try {
-      const fullCourse = await hydrateCourseFullContent(course);
+      const fullCourse = mergeCourseWithQuizSettings(await hydrateCourseFullContent(course));
       setPlayingCourse({ course: fullCourse, previewOnly });
     } finally {
       setHydratingCourseId(null);
@@ -1212,6 +1231,11 @@ export default function App() {
           course={playingCourse.course}
           user={user}
           previewOnly={playingCourse.previewOnly}
+          existingProgress={
+            learnerProgress.find((p) => p.course_id === playingCourse.course.id) ||
+            progressList.find((p) => p.course_id === playingCourse.course.id) ||
+            null
+          }
           onBack={() => setPlayingCourse(null)}
           onCompleted={async () => {
             await loadAllData(user);
@@ -1226,15 +1250,33 @@ export default function App() {
   const canChangeTheme = user.role === 'admin' && workspaceMode === 'admin';
   const canManage =
     user.role === 'admin' || user.role === 'formateur' || isManagerRole;
+
+  const sidebarAlertsCount = useMemo(() => {
+    if (!canManage) return 0;
+    const scopedProf = isManagerRole
+      ? profiles.filter((p) =>
+          isLearnerAssignedToManager(p, activeProfileMatch, user.username)
+        )
+      : profiles;
+    return collectDeadlineAndExpiryAlerts({
+      profiles: scopedProf,
+      courses,
+      groups,
+      progressList,
+    }).length;
+  }, [canManage, isManagerRole, profiles, activeProfileMatch, user.username, courses, groups, progressList]);
+
   const adminNav: NavItem[] = isManagerRole
     ? [
         { id: 'global', label: str.overview },
+        { id: 'alertes', label: 'Alertes', badgeCount: sidebarAlertsCount },
         { id: 'utilisateurs', label: 'Mes apprenants' },
         { id: 'resultats', label: str.results },
         { id: 'extractions', label: str.extractions },
       ]
     : [
         { id: 'global', label: str.overview },
+        { id: 'alertes', label: 'Alertes', badgeCount: sidebarAlertsCount },
         { id: 'cours', label: str.courses },
         { id: 'utilisateurs', label: str.users },
         { id: 'resultats', label: str.results },
@@ -1330,6 +1372,7 @@ export default function App() {
             }
           }}
           reducedMotion={reducedMotion}
+          onOpenChangePassword={() => setChangePasswordOpen(true)}
         />
 
         <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-7 space-y-6">
@@ -1408,6 +1451,9 @@ export default function App() {
               groups={groups}
               profiles={profiles}
               progressList={progressList}
+              learningPaths={learningPaths}
+              evaluations={evaluations}
+              onLearningPathsChanged={setLearningPaths}
               onNavigateTab={(tab) => setAdminTab(tab)}
               onAddCourse={() => {
                 setEditingCourse(null);
@@ -1435,6 +1481,7 @@ export default function App() {
             user={user}
             courses={courses}
             profiles={profiles}
+            learningPaths={learningPaths}
             userEnrollments={userEnrollments}
             userPendingRequests={userPendingRequests}
             learnerProgress={learnerProgress}
@@ -1444,6 +1491,7 @@ export default function App() {
             onLaunchCourse={(course) => {
               void openCourseForPlay(course, false);
             }}
+            onOpenChangePassword={() => setChangePasswordOpen(true)}
             onRequestEnrollment={handleRequestEnrollment}
           />
         )}
@@ -1529,6 +1577,13 @@ export default function App() {
           onClose={() => setThemeModalOpen(false)}
         />
       )}
+
+      <ChangePasswordModal
+        open={changePasswordOpen}
+        username={user.username}
+        userName={user.name}
+        onClose={() => setChangePasswordOpen(false)}
+      />
     </div>
   );
 }

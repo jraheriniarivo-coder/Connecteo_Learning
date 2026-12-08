@@ -13,6 +13,7 @@ import {
   X,
   Building2,
   UserCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import type { UserSession } from '../types';
 import type { NavItem } from './TopBar';
@@ -44,6 +45,7 @@ interface SidebarNavProps {
 
 const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   global: LayoutGrid,
+  alertes: AlertTriangle,
   cours: BookOpen,
   utilisateurs: Users,
   resultats: BarChart3,
@@ -161,7 +163,12 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                         activeNav === item.id ? 'text-[#087c78]' : 'text-[#71818a]'
                       }`}
                     />
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate flex-1 text-left">{item.label}</span>
+                    {typeof item.badgeCount === 'number' && item.badgeCount > 0 && (
+                      <span className="px-1.5 py-0.5 min-w-[20px] rounded-md bg-[#f59e0b] text-white text-[11px] font-bold text-center tabular-nums">
+                        {item.badgeCount}
+                      </span>
+                    )}
                   </button>
 
                   {isGlobal && workspaceMode === 'admin' && onSelectGlobalSegment && (

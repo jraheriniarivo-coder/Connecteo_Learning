@@ -88,7 +88,7 @@ import {
   ManagerTeamDashboardPanel,
 } from './AdminEnhancementsPanels';
 
-export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats' | 'extractions';
+export type AdminTab = 'global' | 'alertes' | 'cours' | 'utilisateurs' | 'resultats' | 'extractions';
 
 interface AdminDashboardProps {
   activeTab: AdminTab;
@@ -212,13 +212,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterSession, setFilterSession] = useState('');
   const [confirmDeleteCourseId, setConfirmDeleteCourseId] = useState<number | null>(null);
 
-  // Sous-rubrique Vue globale : Vue d'ensemble / Interne / Externe
-  const [internalGlobalSegment, setInternalGlobalSegment] = useState<'overview' | 'interne' | 'externe'>('overview');
-  const globalSegment = controlledGlobalSegment ?? internalGlobalSegment;
-  const setGlobalSegment = (segment: 'overview' | 'interne' | 'externe') => {
-    setInternalGlobalSegment(segment);
-    onChangeGlobalSegment?.(segment);
-  };
+  // Sous-rubrique Vue globale pilotée depuis le menu de gauche : Vue d'ensemble / Interne / Externe
+  const globalSegment = controlledGlobalSegment ?? 'overview';
 
   // User filters, modal & CSV import
   const [profileSearch, setProfileSearch] = useState('');
@@ -444,26 +439,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       Array.from(
         new Set(scopedProfiles.map((p) => (p.company_name || '').trim()).filter(Boolean))
       ).sort(),
-    [scopedProfiles]
-  );
-
-  const internalLearnersCount = useMemo(
-    () =>
-      scopedProfiles.filter(
-        (p) =>
-          (p.role || 'apprenant').toLowerCase() !== 'admin' &&
-          normalizeUserCategory(p) === 'interne'
-      ).length,
-    [scopedProfiles]
-  );
-
-  const externalLearnersCount = useMemo(
-    () =>
-      scopedProfiles.filter(
-        (p) =>
-          (p.role || 'apprenant').toLowerCase() !== 'admin' &&
-          normalizeUserCategory(p) === 'externe'
-      ).length,
     [scopedProfiles]
   );
 
@@ -1412,52 +1387,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
 
-          {/* Sous-rubriques Vue globale : Vue d'ensemble / Interne / Externe */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#eef3f4]">
-              <button
-                type="button"
-                onClick={() => setGlobalSegment('overview')}
-                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
-                  globalSegment === 'overview'
-                    ? 'bg-white text-[#087c78] shadow-xs'
-                    : 'text-[#5d6c71] hover:text-[#172b36]'
-                }`}
-              >
-                Vue d&apos;ensemble
-              </button>
-              <button
-                type="button"
-                onClick={() => setGlobalSegment('interne')}
-                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
-                  globalSegment === 'interne'
-                    ? 'bg-white text-[#087c78] shadow-xs'
-                    : 'text-[#5d6c71] hover:text-[#172b36]'
-                }`}
-              >
-                Réalisations Internes ({internalLearnersCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setGlobalSegment('externe')}
-                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
-                  globalSegment === 'externe'
-                    ? 'bg-white text-[#087c78] shadow-xs'
-                    : 'text-[#5d6c71] hover:text-[#172b36]'
-                }`}
-              >
-                Réalisations Externes ({externalLearnersCount})
-              </button>
-            </div>
-
-            {globalSegment === 'overview' && (
-              <div className="text-[11px] text-[#64767e] tabular-nums">
-                <strong className="text-[#172b36]">{internalLearnersCount}</strong> interne(s) ·{' '}
-                <strong className="text-[#096475]">{externalLearnersCount}</strong> externe(s) ({uniqueCompanies.length} société(s))
-              </div>
-            )}
-          </div>
-
           {globalSegment === 'interne' ? (
             <GlobalSegmentAnalytics
               segment="interne"
@@ -1490,15 +1419,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onInspectProfile={(id) => setInspectedProfileId(id)}
                 />
               )}
-
-              <DeadlineAlertsBanner
-                profiles={scopedProfiles}
-                courses={courses}
-                groups={scopedGroups}
-                progressList={scopedProgressList}
-                senderName={userName}
-                onInspectProfile={(id) => setInspectedProfileId(id)}
-              />
 
           {/* 4 KPI Cards avec pastilles iconiques teintées */}
           <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1964,6 +1884,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
             </>
           )}
+        </div>
+      )}
+
+      {/* ALERTES D'ÉCHÉANCE */}
+      {activeTab === 'alertes' && (
+        <div className="space-y-5">
+          <div>
+            <p className="text-[10px] font-bold tracking-[1.3px] text-[#0b9892] uppercase mb-1">
+              {isTrainer ? t.trainerSpace : isManager ? t.managerSpace : t.workspace}
+            </p>
+            <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b36]">
+              Alertes d&apos;échéance &amp; relances
+            </h1>
+            <p className="text-xs text-[#71818a] mt-0.5">
+              Suivez les accès clients externes arrivant à expiration (J-7 / J-3) et les modules obligatoires en retard, avec relance directe Outlook 365.
+            </p>
+          </div>
+
+          <DeadlineAlertsBanner
+            standalonePage
+            profiles={scopedProfiles}
+            courses={courses}
+            groups={scopedGroups}
+            progressList={scopedProgressList}
+            senderName={userName}
+            onInspectProfile={(id) => setInspectedProfileId(id)}
+          />
         </div>
       )}
 
