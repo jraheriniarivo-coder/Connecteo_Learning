@@ -50,8 +50,8 @@ export const PLATFORM_THEMES: PlatformThemeMeta[] = [
     shortLabel: 'Noël',
     periodLabel: 'Décembre · De saison',
     description:
-      'Flocons de neige animés, étoiles dorées scintillantes et couronne de houx.',
-    swatches: ['#0b8a77', '#c0392b', '#d4af37'],
+      'Traîneau du Père Noël, lutins qui courent, flocons de neige et sapin illuminé.',
+    swatches: ['#0b8a77', '#d62828', '#d4af37'],
     seasonalHighlight: true,
   },
   {
@@ -60,7 +60,7 @@ export const PLATFORM_THEMES: PlatformThemeMeta[] = [
     shortLabel: 'Nouvel An',
     periodLabel: 'Janvier',
     description:
-      'Feux d’artifice stylisés, confettis dorés flottants et éclats festifs.',
+      'Feux d’artifice animés, fusées festives et pluie de confettis dorés.',
     swatches: ['#096475', '#d4a017', '#eef5fa'],
   },
   {
@@ -69,7 +69,7 @@ export const PLATFORM_THEMES: PlatformThemeMeta[] = [
     shortLabel: 'Pâques',
     periodLabel: 'Printemps',
     description:
-      'Œufs décorés pastel, fleurs printanières et papillons en mouvement doux.',
+      'Lapins de Pâques en aller-retour, œufs décorés, fleurs et papillons.',
     swatches: ['#e88db4', '#7fc8a9', '#f4c95d'],
   },
   {
@@ -78,8 +78,8 @@ export const PLATFORM_THEMES: PlatformThemeMeta[] = [
     shortLabel: 'Madagascar',
     periodLabel: 'Mois de Juin · 26 Jona',
     description:
-      'Rubans tricolores rouge-vert-blanc, Ravinala et lanternes festives de juin.',
-    swatches: ['#c82829', '#007e3a', '#f7faf8'],
+      'Drapeau national flottant (blanc, rouge #fc3d32, vert #007e3a), Ravinala et lampions.',
+    swatches: ['#fc3d32', '#007e3a', '#ffffff'],
   },
   {
     id: 'halloween',
@@ -87,8 +87,8 @@ export const PLATFORM_THEMES: PlatformThemeMeta[] = [
     shortLabel: 'Halloween',
     periodLabel: 'Octobre',
     description:
-      'Citrouille lumineuse animée, chauves-souris nocturnes et feuilles d’automne.',
-    swatches: ['#e67e22', '#6c3483', '#2c3e50'],
+      'Sorcière sur balai, momie en mouvement, chauves-souris et citrouille lumineuse.',
+    swatches: ['#f37316', '#5b2c83', '#1f162b'],
   },
 ];
 

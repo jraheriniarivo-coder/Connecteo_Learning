@@ -38,17 +38,17 @@
   }
 
   html[data-platform-theme="madagascar"] {
-    --connecteo-bg: #f6faf7;
+    --connecteo-bg: #f7fbf8;
     --connecteo-primary: #007e3a;
     --connecteo-primary-dark: #00612d;
-    --connecteo-pale: #e8f5ee;
+    --connecteo-pale: #e8f6ee;
   }
 
   html[data-platform-theme="halloween"] {
-    --connecteo-bg: #faf6f2;
-    --connecteo-primary: #d96b18;
-    --connecteo-primary-dark: #b3520c;
-    --connecteo-pale: #fdf0e5;
+    --connecteo-bg: #faf5ef;
+    --connecteo-primary: #e06512;
+    --connecteo-primary-dark: #b34907;
+    --connecteo-pale: #feefe2;
   }
 
   html.dark {
@@ -210,20 +210,20 @@ html.dark table tbody tr:hover {
 /* Animations compositées GPU (transform / opacity uniquement) pour les thèmes */
 @keyframes theme-fall {
   0% {
-    transform: translate3d(0, -32px, 0) rotate(0deg);
+    transform: translate3d(0, -36px, 0) rotate(0deg);
     opacity: 0;
   }
-  10% {
-    opacity: 0.78;
+  8% {
+    opacity: 0.92;
   }
   50% {
-    transform: translate3d(18px, 48vh, 0) rotate(140deg);
+    transform: translate3d(26px, 48vh, 0) rotate(160deg);
   }
-  90% {
-    opacity: 0.7;
+  92% {
+    opacity: 0.85;
   }
   100% {
-    transform: translate3d(-14px, 102vh, 0) rotate(280deg);
+    transform: translate3d(-20px, 103vh, 0) rotate(320deg);
     opacity: 0;
   }
 }
@@ -233,38 +233,124 @@ html.dark table tbody tr:hover {
     transform: translate3d(0, 0, 0);
   }
   50% {
-    transform: translate3d(0, -7px, 0);
+    transform: translate3d(0, -10px, 0);
   }
 }
 
 @keyframes theme-sway {
   0%, 100% {
-    transform: rotate(-2.5deg);
+    transform: rotate(-3.5deg);
   }
   50% {
-    transform: rotate(2.5deg);
+    transform: rotate(3.5deg);
   }
 }
 
 @keyframes theme-twinkle {
   0%, 100% {
-    opacity: 0.45;
-    transform: scale(0.94);
+    opacity: 0.55;
+    transform: scale(0.92);
   }
   50% {
     opacity: 1;
-    transform: scale(1.08);
+    transform: scale(1.14);
   }
 }
 
 @keyframes theme-burst {
   0%, 100% {
-    opacity: 0.45;
-    transform: scale(0.92) rotate(0deg);
+    opacity: 0.5;
+    transform: scale(0.86) rotate(0deg);
   }
   50% {
-    opacity: 0.85;
-    transform: scale(1.06) rotate(12deg);
+    opacity: 1;
+    transform: scale(1.12) rotate(18deg);
+  }
+}
+
+@keyframes theme-cruise-rtl {
+  0% {
+    transform: translate3d(105vw, 6px, 0);
+    opacity: 0;
+  }
+  8% {
+    opacity: 0.95;
+  }
+  50% {
+    transform: translate3d(42vw, -12px, 0);
+  }
+  92% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(-32vw, 4px, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes theme-patrol-bounce {
+  0% {
+    transform: translate3d(3vw, 0, 0) scaleX(1);
+  }
+  47% {
+    transform: translate3d(76vw, 0, 0) scaleX(1);
+  }
+  50% {
+    transform: translate3d(76vw, 0, 0) scaleX(-1);
+  }
+  97% {
+    transform: translate3d(3vw, 0, 0) scaleX(-1);
+  }
+  100% {
+    transform: translate3d(3vw, 0, 0) scaleX(1);
+  }
+}
+
+@keyframes theme-patrol-bounce-reverse {
+  0% {
+    transform: translate3d(78vw, 0, 0) scaleX(-1);
+  }
+  47% {
+    transform: translate3d(6vw, 0, 0) scaleX(-1);
+  }
+  50% {
+    transform: translate3d(6vw, 0, 0) scaleX(1);
+  }
+  97% {
+    transform: translate3d(78vw, 0, 0) scaleX(1);
+  }
+  100% {
+    transform: translate3d(78vw, 0, 0) scaleX(-1);
+  }
+}
+
+@keyframes theme-hop {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  45% {
+    transform: translate3d(0, -14px, 0) rotate(-3deg);
+  }
+  70% {
+    transform: translate3d(0, -4px, 0) rotate(2deg);
+  }
+}
+
+@keyframes theme-wobble-walk {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-5deg);
+  }
+  50% {
+    transform: translate3d(0, -5px, 0) rotate(5deg);
+  }
+}
+
+@keyframes theme-wave {
+  0%, 100% {
+    transform: skewY(-2.5deg) scaleX(0.98);
+  }
+  50% {
+    transform: skewY(2.5deg) scaleX(1.02);
   }
 }
 
@@ -276,37 +362,77 @@ html.dark table tbody tr:hover {
 }
 
 .theme-anim-float {
-  animation: theme-float 4.8s ease-in-out infinite;
+  animation: theme-float 4.2s ease-in-out infinite;
   will-change: transform;
 }
 
 .theme-anim-sway {
   transform-origin: center;
-  animation: theme-sway 5.2s ease-in-out infinite;
+  animation: theme-sway 4.5s ease-in-out infinite;
   will-change: transform;
 }
 
 .theme-anim-twinkle {
   transform-origin: center;
-  animation: theme-twinkle 3s ease-in-out infinite;
+  animation: theme-twinkle 2.4s ease-in-out infinite;
   will-change: transform, opacity;
 }
 
 .theme-anim-burst {
   transform-origin: center;
-  animation: theme-burst 5.5s ease-in-out infinite;
+  animation: theme-burst 4.4s ease-in-out infinite;
   will-change: transform, opacity;
+}
+
+.theme-anim-cruise-rtl {
+  animation: theme-cruise-rtl 17s linear infinite;
+  will-change: transform, opacity;
+}
+
+.theme-anim-patrol {
+  animation: theme-patrol-bounce 16s linear infinite;
+  will-change: transform;
+}
+
+.theme-anim-patrol-reverse {
+  animation: theme-patrol-bounce-reverse 19s linear infinite;
+  will-change: transform;
+}
+
+.theme-anim-hop {
+  transform-origin: bottom center;
+  animation: theme-hop 0.65s ease-in-out infinite;
+  will-change: transform;
+}
+
+.theme-anim-walk {
+  transform-origin: bottom center;
+  animation: theme-wobble-walk 0.8s ease-in-out infinite;
+  will-change: transform;
+}
+
+.theme-anim-wave {
+  transform-origin: left center;
+  animation: theme-wave 3.2s ease-in-out infinite;
+  will-change: transform;
 }
 
 .theme-reduced-motion .theme-anim-fall,
 .theme-reduced-motion .theme-anim-float,
 .theme-reduced-motion .theme-anim-sway,
 .theme-reduced-motion .theme-anim-twinkle,
-.theme-reduced-motion .theme-anim-burst {
+.theme-reduced-motion .theme-anim-burst,
+.theme-reduced-motion .theme-anim-cruise-rtl,
+.theme-reduced-motion .theme-anim-patrol,
+.theme-reduced-motion .theme-anim-patrol-reverse,
+.theme-reduced-motion .theme-anim-hop,
+.theme-reduced-motion .theme-anim-walk,
+.theme-reduced-motion .theme-anim-wave {
   animation: none !important;
 }
 
-.theme-reduced-motion .theme-anim-fall {
+.theme-reduced-motion .theme-anim-fall,
+.theme-reduced-motion .theme-anim-cruise-rtl {
   display: none;
 }
 
@@ -315,11 +441,18 @@ html.dark table tbody tr:hover {
   .theme-anim-float,
   .theme-anim-sway,
   .theme-anim-twinkle,
-  .theme-anim-burst {
+  .theme-anim-burst,
+  .theme-anim-cruise-rtl,
+  .theme-anim-patrol,
+  .theme-anim-patrol-reverse,
+  .theme-anim-hop,
+  .theme-anim-walk,
+  .theme-anim-wave {
     animation: none !important;
   }
 
-  .theme-anim-fall {
+  .theme-anim-fall,
+  .theme-anim-cruise-rtl {
     display: none;
   }
 }
