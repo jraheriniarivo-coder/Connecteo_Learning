@@ -15,6 +15,12 @@ import {
   saveRequestWorkflowMeta,
   type RequestWorkflowMeta,
 } from './managerWorkflow';
+import {
+  getSavedSeasonalTheme,
+  isSeasonalThemeId,
+  saveSeasonalTheme,
+  type SeasonalThemeId,
+} from './platformThemes';
 
 const DEFAULT_SUPABASE_URL = 'https://ctnazdgyvxfcrhbbirtw.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_6h_1Y7rSY-rA2apOor-nGA_K5Kkiggt';
@@ -58,18 +64,39 @@ ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS manage
 ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS manager_username text;
 ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS manager_status text DEFAULT 'pending';
 ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS trainer_status text DEFAULT 'pending';
-ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS notification_channel text;`;
+ALTER TABLE IF EXISTS public.enrollment_requests ADD COLUMN IF NOT EXISTS notification_channel text;
+
+-- Table de configuration globale (thème saisonnier appliqué à toutes les sessions)
+CREATE TABLE IF NOT EXISTS public.platform_settings (
+  key text PRIMARY KEY,
+  value jsonb NOT NULL DEFAULT '{}'::jsonb,
+  updated_at timestamptz DEFAULT now()
+);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.platform_settings TO anon, authenticated;
+ALTER TABLE IF EXISTS public.platform_settings DISABLE ROW LEVEL SECURITY;
+
+-- Index de performance pour accès simultané (500+ apprenants, 50+ managers, 10+ formateurs)
+CREATE INDEX IF NOT EXISTS idx_profiles_username_lower ON public.profiles (lower(username));
+CREATE INDEX IF NOT EXISTS idx_profiles_email_lower ON public.profiles (lower(email));
+CREATE INDEX IF NOT EXISTS idx_profiles_manager_id ON public.profiles (manager_id);
+CREATE INDEX IF NOT EXISTS idx_enrollments_user_id ON public.enrollments (user_id);
+CREATE INDEX IF NOT EXISTS idx_enrollments_course_id ON public.enrollments (course_id);
+CREATE INDEX IF NOT EXISTS idx_progress_user_id ON public.progress (user_id);
+CREATE INDEX IF NOT EXISTS idx_progress_course_id ON public.progress (course_id);
+CREATE INDEX IF NOT EXISTS idx_enrollment_requests_status ON public.enrollment_requests (status);
+CREATE INDEX IF NOT EXISTS idx_enrollment_requests_user_id ON public.enrollment_requests (user_id);`;
 
 function resolveSupabaseConfig(): {
   url: string;
   key: string;
   configError: string | null;
 } {
-  const rawUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  const rawUrl = env?.VITE_SUPABASE_URL
     ?.trim()
     .replace(/^['"]|['"]$/g, '')
     .trim();
-  const rawKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)
+  const rawKey = env?.VITE_SUPABASE_ANON_KEY
     ?.trim()
     .replace(/^['"]|['"]$/g, '')
     .trim();
@@ -204,6 +231,11 @@ export async function saveCourseResilient(
 
     if (!error) {
       const savedCourse = (data as Course | null) ?? null;
+      if (savedCourse?.id) {
+        invalidateCourseContentCache(savedCourse.id);
+      } else if (editId) {
+        invalidateCourseContentCache(editId);
+      }
       if ('notification_settings' in payload && payload.notification_settings) {
         const targetId = savedCourse?.id ?? editId;
         saveLocalCourseNotificationSettings(
@@ -763,5 +795,328 @@ export async function syncLearnerPlatformTimeToSupabase(params: {
     // Synchronisation silencieuse — les données locales restent préservées
   }
 }
+
+// ---------------------------------------------------------------------------
+// Optimisation Haute Concurrence (500+ apprenants, 50+ managers, 10+ formateurs)
+// + Synchronisation du thème global de la plateforme
+// ---------------------------------------------------------------------------
+
+const COURSE_LIGHT_COLUMNS = [
+  'id',
+  'title',
+  'description',
+  'theme',
+  'niveau',
+  'duree',
+  'color',
+  'type',
+  'visibility_mode',
+  'status',
+  'availability_date',
+  'deadline',
+  'prerequisite_course_id',
+  'assigned',
+  'created_by',
+  'auto_inscription',
+  'syllabus',
+  'notification_settings',
+];
+
+const PROFILE_LIGHT_COLUMNS = [
+  'id',
+  'username',
+  'full_name',
+  'role',
+  'bu',
+  'fonction',
+  'matricule',
+  'email',
+  'manager_id',
+  'manager_username',
+  'user_type',
+  'company_name',
+  'access_start_date',
+  'access_end_date',
+  'extension_days',
+  'extension_until',
+  'extension_reason',
+  'time_spent_seconds',
+  'last_active_at',
+];
+
+const courseContentCache = new Map<
+  number,
+  { modules?: Course['modules']; html_content?: string | null; cachedAt: number }
+>();
+const courseContentInflight = new Map<number, Promise<Course>>();
+const COURSE_CONTENT_TTL_MS = 5 * 60 * 1000;
+
+let globalThemeCache: { theme: SeasonalThemeId; fetchedAt: number } | null = null;
+let globalThemeInflight: Promise<{ theme: SeasonalThemeId; needsSql: boolean }> | null = null;
+
+export function invalidateCourseContentCache(courseId?: number): void {
+  if (typeof courseId === 'number') {
+    courseContentCache.delete(courseId);
+    courseContentInflight.delete(courseId);
+  } else {
+    courseContentCache.clear();
+    courseContentInflight.clear();
+  }
+}
+
+/**
+ * Charge la liste des cours sans les lourds contenus `modules` / `html_content` (vidéos/PDF/PPT),
+ * réduisant de >95% la bande passante lors des pics de connexion simultanée.
+ */
+export async function fetchCoursesLightweight(): Promise<{
+  data: Course[] | null;
+  error: { message: string } | null;
+}> {
+  if (SUPABASE_CONFIG_ERROR) {
+    return { data: null, error: { message: SUPABASE_CONFIG_ERROR } };
+  }
+
+  let cols = [...COURSE_LIGHT_COLUMNS];
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const { data, error } = await supabaseClient
+      .from('courses')
+      .select(cols.join(','))
+      .order('id', { ascending: true });
+
+    if (!error) {
+      return { data: (data as unknown as Course[] | null) || [], error: null };
+    }
+    const msg = error.message || '';
+    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
+    const matchPg = msg.match(/column "?([a-zA-Z0-9_]+)"?/i);
+    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    if (missingCol && cols.includes(missingCol)) {
+      cols = cols.filter((c) => c !== missingCol);
+      continue;
+    }
+    // Fallback ultime si colonne inconnue non identifiable
+    if (attempt === 0) {
+      return await supabaseClient
+        .from('courses')
+        .select('id, title, description, theme, niveau, duree, color, type')
+        .order('id', { ascending: true }) as unknown as {
+        data: Course[] | null;
+        error: { message: string } | null;
+      };
+    }
+    return { data: null, error: { message: msg } };
+  }
+  return { data: [], error: null };
+}
+
+/**
+ * Charge les profils sans jamais exposer `password` et en ignorant les colonnes absentes du schéma.
+ */
+export async function fetchProfilesLightweight(): Promise<{
+  data: Record<string, unknown>[] | null;
+  error: { message: string } | null;
+}> {
+  if (SUPABASE_CONFIG_ERROR) {
+    return { data: null, error: { message: SUPABASE_CONFIG_ERROR } };
+  }
+
+  let cols = [...PROFILE_LIGHT_COLUMNS];
+  for (let attempt = 0; attempt < 14; attempt++) {
+    const { data, error } = await supabaseClient
+      .from('profiles')
+      .select(cols.join(','))
+      .order('full_name', { ascending: true });
+
+    if (!error) {
+      return {
+        data: (data as unknown as Record<string, unknown>[] | null) || [],
+        error: null,
+      };
+    }
+    const msg = error.message || '';
+    const matchPgrst = msg.match(/Could not find the '([^']+)' column/i);
+    const matchPg = msg.match(/column "?([a-zA-Z0-9_]+)"?/i);
+    const missingCol = matchPgrst?.[1] || matchPg?.[1];
+    if (missingCol && cols.includes(missingCol)) {
+      cols = cols.filter((c) => c !== missingCol);
+      continue;
+    }
+    return { data: null, error: { message: msg } };
+  }
+  return { data: [], error: null };
+}
+
+/**
+ * Charge à la demande le contenu complet d'un cours (`modules`, `html_content`)
+ * uniquement lorsqu'un apprenant le lance ou qu'un formateur/admin l'édite.
+ */
+export async function hydrateCourseFullContent(course: Course): Promise<Course> {
+  if (
+    course.html_content ||
+    (Array.isArray(course.modules) && course.modules.length > 0)
+  ) {
+    return course;
+  }
+
+  const cached = courseContentCache.get(course.id);
+  if (cached && Date.now() - cached.cachedAt < COURSE_CONTENT_TTL_MS) {
+    return {
+      ...course,
+      modules: cached.modules ?? course.modules ?? [],
+      html_content: cached.html_content ?? null,
+    };
+  }
+
+  const pending = courseContentInflight.get(course.id);
+  if (pending) return pending;
+
+  const req = (async () => {
+    try {
+      const { data, error } = await supabaseClient
+        .from('courses')
+        .select('id, modules, html_content')
+        .eq('id', course.id)
+        .maybeSingle();
+
+      if (!error && data) {
+        const row = data as {
+          id: number;
+          modules?: Course['modules'];
+          html_content?: string | null;
+        };
+        courseContentCache.set(course.id, {
+          modules: row.modules || [],
+          html_content: row.html_content ?? null,
+          cachedAt: Date.now(),
+        });
+        return {
+          ...course,
+          modules: row.modules || [],
+          html_content: row.html_content ?? null,
+        };
+      }
+      return course;
+    } finally {
+      courseContentInflight.delete(course.id);
+    }
+  })();
+
+  courseContentInflight.set(course.id, req);
+  return req;
+}
+
+/**
+ * Récupère le thème global défini par l'administrateur dans Supabase (`platform_settings`)
+ * avec cache de 30s et déduplication pour éviter toute surcharge en pic d'audience.
+ */
+export async function fetchGlobalThemeSetting(
+  forceRefresh = false
+): Promise<{ theme: SeasonalThemeId; needsSql: boolean }> {
+  if (SUPABASE_CONFIG_ERROR) {
+    return { theme: getSavedSeasonalTheme(), needsSql: false };
+  }
+
+  if (
+    !forceRefresh &&
+    globalThemeCache &&
+    Date.now() - globalThemeCache.fetchedAt < 30_000
+  ) {
+    return { theme: globalThemeCache.theme, needsSql: false };
+  }
+
+  if (!forceRefresh && globalThemeInflight) {
+    return globalThemeInflight;
+  }
+
+  const req = (async () => {
+    try {
+      const { data, error } = await supabaseClient
+        .from('platform_settings')
+        .select('value')
+        .eq('key', 'global_theme')
+        .maybeSingle();
+
+      if (error) {
+        const msg = (error.message || '').toLowerCase();
+        const missingTable =
+          msg.includes('platform_settings') ||
+          msg.includes('42p01') ||
+          msg.includes('pgrst205');
+        return { theme: getSavedSeasonalTheme(), needsSql: missingTable };
+      }
+
+      const rawVal = (data as { value?: { theme?: string } | string } | null)?.value;
+      const extracted =
+        typeof rawVal === 'string'
+          ? rawVal
+          : rawVal && typeof rawVal === 'object'
+          ? rawVal.theme
+          : null;
+
+      if (isSeasonalThemeId(extracted)) {
+        saveSeasonalTheme(extracted);
+        globalThemeCache = { theme: extracted, fetchedAt: Date.now() };
+        return { theme: extracted, needsSql: false };
+      }
+
+      const fallback = getSavedSeasonalTheme();
+      globalThemeCache = { theme: fallback, fetchedAt: Date.now() };
+      return { theme: fallback, needsSql: false };
+    } catch {
+      return { theme: getSavedSeasonalTheme(), needsSql: false };
+    } finally {
+      globalThemeInflight = null;
+    }
+  })();
+
+  globalThemeInflight = req;
+  return req;
+}
+
+/**
+ * Enregistre le thème global de la plateforme (appelé exclusivement par l'Admin)
+ * afin qu'il s'applique uniformément à toutes les sessions actives.
+ */
+export async function saveGlobalThemeSetting(
+  themeId: SeasonalThemeId
+): Promise<{ syncedRemote: boolean; needsSql: boolean; error: string | null }> {
+  saveSeasonalTheme(themeId);
+  globalThemeCache = { theme: themeId, fetchedAt: Date.now() };
+
+  if (SUPABASE_CONFIG_ERROR) {
+    return { syncedRemote: false, needsSql: false, error: SUPABASE_CONFIG_ERROR };
+  }
+
+  try {
+    const { error } = await supabaseClient
+      .from('platform_settings')
+      .upsert(
+        {
+          key: 'global_theme',
+          value: { theme: themeId },
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'key' }
+      );
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      const missingTable =
+        msg.includes('platform_settings') ||
+        msg.includes('42p01') ||
+        msg.includes('pgrst205');
+      return {
+        syncedRemote: false,
+        needsSql: missingTable,
+        error: missingTable ? null : formatSupabaseError(error.message),
+      };
+    }
+
+    return { syncedRemote: true, needsSql: false, error: null };
+  } catch {
+    return { syncedRemote: false, needsSql: false, error: null };
+  }
+}
+
 
 

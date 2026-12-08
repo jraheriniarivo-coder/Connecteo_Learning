@@ -4,9 +4,13 @@ import { supabaseClient } from '../lib/supabase';
 import { mergeProfileWithLocalExternalMeta } from '../lib/externalAccess';
 
 import { mergeProfileWithManagerMeta } from '../lib/managerWorkflow';
+import type { SeasonalThemeId } from '../lib/platformThemes';
+import { ThemeOverlay, ThemeTopRibbon } from './ThemeOverlay';
 
 interface LoginViewProps {
   onLogin: (user: UserSession) => void;
+  seasonalTheme?: SeasonalThemeId;
+  reducedMotion?: boolean;
 }
 
 interface ProfileAuthRecord {
@@ -86,7 +90,11 @@ const FALLBACK_ACCOUNTS: Array<UserSession & { password: string }> = [
   { username: 'test2', password: 'pass2', name: 'Test 2', role: 'apprenant' },
 ];
 
-export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
+export const LoginView: React.FC<LoginViewProps> = ({
+  onLogin,
+  seasonalTheme = 'normal',
+  reducedMotion = false,
+}) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -105,9 +113,110 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
     setSubmitting(true);
     setError('');
 
+    const findProfileRecord = async (
+      identifier: string
+    ): Promise<ProfileAuthRecord | null> => {
+      const cleanId = identifier.trim();
+      const attemptSelect = async (cols: string) => {
+        const byUsername = await supabaseClient
+          .from('profiles')
+          .select(cols)
+          .ilike('username', cleanId)
+          .limit(1);
+        if (!byUsername.error && Array.isArray(byUsername.data) && byUsername.data[0]) {
+          return { record: byUsername.data[0] as unknown as ProfileAuthRecord, error: null };
+        }
+        if (cleanId.includes('@')) {
+          const byEmail = await supabaseClient
+            .from('profiles')
+            .select(cols)
+            .ilike('email', cleanId)
+            .limit(1);
+          if (!byEmail.error && Array.isArray(byEmail.data) && byEmail.data[0]) {
+            return { record: byEmail.data[0] as unknown as ProfileAuthRecord, error: null };
+          }
+          return { record: null, error: byEmail.error || byUsername.error };
+        }
+        return { record: null, error: byUsername.error };
+      };
+
+      const fullAttempt = await attemptSelect('*');
+      if (fullAttempt.record) return fullAttempt.record;
+      if (fullAttempt.error) {
+        const minimalAttempt = await attemptSelect(
+          'id, username, full_name, role, matricule, email'
+        );
+        if (minimalAttempt.record) return minimalAttempt.record;
+      }
+      return null;
+    };
+
     try {
-      // 1. Authentification via Supabase Auth si l'identifiant est un e-mail
-      if (u.includes('@')) {
+      // 1. Recherche du profil dans Supabase `profiles` (par identifiant ou e-mail, insensible à la casse)
+      const profileRecord = await findProfileRecord(u);
+
+      if (profileRecord) {
+        const resolvedRole = normalizeUserRole(profileRecord.role);
+
+        // 1a. Mot de passe enregistré en base Supabase (`profiles.password`) -> fonctionne sur tous les PC
+        if (typeof profileRecord.password === 'string' && profileRecord.password.length > 0) {
+          if (profileRecord.password === p) {
+            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+            return;
+          }
+          setError('Identifiant ou mot de passe incorrect.');
+          return;
+        }
+
+        // 1b. Si la colonne `password` n'est pas encore renseignée, tentative via Supabase Auth (si e-mail disponible)
+        const authEmailCandidate =
+          (u.includes('@') ? u : '') ||
+          (profileRecord.email && profileRecord.email.includes('@')
+            ? profileRecord.email
+            : '');
+        if (authEmailCandidate) {
+          const { data: authData, error: authErr } =
+            await supabaseClient.auth.signInWithPassword({
+              email: authEmailCandidate,
+              password: p,
+            });
+          if (!authErr && authData.user) {
+            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+            return;
+          }
+        }
+
+        // 1c. Vérification du cache local (utile sur le poste administrateur avant création de la colonne SQL)
+        try {
+          const rawCreds = localStorage.getItem('connecteo_local_creds');
+          const creds = rawCreds ? (JSON.parse(rawCreds) as Record<string, string>) : {};
+          const matchedCred =
+            creds[profileRecord.username] ||
+            creds[u] ||
+            Object.entries(creds).find(
+              ([k]) =>
+                k.toLowerCase() === profileRecord.username.toLowerCase() ||
+                k.toLowerCase() === u.toLowerCase()
+            )?.[1];
+          if (matchedCred && matchedCred === p) {
+            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+            return;
+          }
+        } catch {
+          // ignore
+        }
+
+        // 1d. Fallback universel multi-PC via le matricule du profil (si renseigné)
+        if (
+          resolvedRole !== 'admin' &&
+          profileRecord.matricule &&
+          profileRecord.matricule.trim() === p
+        ) {
+          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+          return;
+        }
+      } else if (u.includes('@')) {
+        // 2. Authentification directe Supabase Auth si le profil n'est pas encore dans `profiles`
         const { data: authData, error: authError } =
           await supabaseClient.auth.signInWithPassword({
             email: u,
@@ -122,100 +231,43 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
               authData.user.email?.split('@')[0] ||
               u
           );
-          const { data: profMatch } = await supabaseClient
-            .from('profiles')
-            .select('*')
-            .eq('username', u)
-            .maybeSingle();
-
-          if (profMatch) {
-            onLogin(buildUserSessionFromRecord(profMatch as ProfileAuthRecord, metaRole));
-          } else {
-            onLogin(
-              buildUserSessionFromRecord(
-                { username: u, full_name: metaName, role: metaRole },
-                metaRole
-              )
-            );
-          }
+          onLogin(
+            buildUserSessionFromRecord(
+              { username: u, email: u, full_name: metaName, role: metaRole },
+              metaRole
+            )
+          );
           return;
         }
       }
 
-      // 2. Vérification dans la table Supabase `profiles` (avec ou sans colonne `password` / colonnes externes)
-      let profileRecord: ProfileAuthRecord | null = null;
-
-      const withPwd = await supabaseClient
-        .from('profiles')
-        .select('*')
-        .eq('username', u)
-        .maybeSingle();
-
-      if (!withPwd.error && withPwd.data) {
-        profileRecord = withPwd.data as ProfileAuthRecord;
-      } else if (withPwd.error) {
-        const withoutPwd = await supabaseClient
-          .from('profiles')
-          .select('id, username, full_name, role, matricule')
-          .eq('username', u)
-          .maybeSingle();
-        if (!withoutPwd.error && withoutPwd.data) {
-          profileRecord = withoutPwd.data as ProfileAuthRecord;
-        }
-      }
-
-      if (profileRecord) {
-        const resolvedRole = normalizeUserRole(profileRecord.role);
-
-        if (typeof profileRecord.password === 'string' && profileRecord.password.length > 0) {
-          if (profileRecord.password === p) {
-            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
-            return;
-          }
-          setError('Identifiant ou mot de passe incorrect.');
-          return;
-        }
-
-        // Vérifie les mots de passe configurés localement lors de la création de profil
-        try {
-          const rawCreds = localStorage.getItem('connecteo_local_creds');
-          const creds = rawCreds ? (JSON.parse(rawCreds) as Record<string, string>) : {};
-          if (creds[u] && creds[u] === p) {
-            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
-            return;
-          }
-        } catch {
-          // ignore
-        }
-
-        // Pour les apprenants créés sans colonne `password`, le matricule fait office de mot de passe initial
-        if (
-          resolvedRole !== 'admin' &&
-          profileRecord.matricule &&
-          profileRecord.matricule === p
-        ) {
-          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
-          return;
-        }
-      }
-
-      // 3. Comptes applicatifs intégrés
+      // 3. Comptes applicatifs intégrés (insensible à la casse sur l'identifiant)
       const localFound = FALLBACK_ACCOUNTS.find(
-        (item) => item.username === u && item.password === p
+        (item) => item.username.toLowerCase() === u.toLowerCase() && item.password === p
       );
       if (localFound) {
-        onLogin({
-          username: localFound.username,
-          name: profileRecord?.full_name || localFound.name,
-          role: localFound.role,
-          user_type: profileRecord?.user_type,
-          company_name: profileRecord?.company_name ?? null,
-          access_start_date: profileRecord?.access_start_date ?? null,
-          access_end_date: profileRecord?.access_end_date ?? null,
-          extension_days: profileRecord?.extension_days ?? 0,
-          extension_until: profileRecord?.extension_until ?? null,
-          extension_reason: profileRecord?.extension_reason ?? null,
-        });
+        onLogin(
+          buildUserSessionFromRecord(
+            profileRecord
+              ? { ...profileRecord, username: localFound.username }
+              : {
+                  username: localFound.username,
+                  full_name: localFound.name,
+                  role: localFound.role,
+                },
+            localFound.role
+          )
+        );
+        return;
+      }
+
+      if (
+        profileRecord &&
+        (typeof profileRecord.password !== 'string' || !profileRecord.password)
+      ) {
+        setError(
+          'Mot de passe non enregistré côté serveur pour ce compte. Saisissez votre matricule ou demandez à l’administrateur d’exécuter le script SQL (colonne password).'
+        );
         return;
       }
 
@@ -228,7 +280,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
   };
 
   return (
-    <div className="min-h-screen flex flex-col lg:flex-row bg-[#f6f9fa]">
+    <div className="min-h-screen flex flex-col bg-[#f6f9fa] relative">
+      <ThemeTopRibbon theme={seasonalTheme} />
+      <ThemeOverlay theme={seasonalTheme} reducedMotion={reducedMotion} />
+      <div className="flex-1 flex flex-col lg:flex-row">
       {/* Colonne gauche : Visuel & Culture Connecteo */}
       <div
         className="hidden lg:flex lg:flex-1 relative overflow-hidden bg-cover bg-center p-14 flex-col justify-center"
@@ -354,6 +409,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLogin }) => {
             </button>
           </form>
         </div>
+      </div>
       </div>
     </div>
   );

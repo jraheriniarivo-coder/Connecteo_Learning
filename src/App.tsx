@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   Course,
   EnrollmentGroup,
@@ -14,10 +14,16 @@ import type {
 } from './types';
 import {
   ensureUserProfile,
+  fetchCoursesLightweight,
+  fetchGlobalThemeSetting,
+  fetchProfilesLightweight,
   formatSupabaseError,
+  hydrateCourseFullContent,
+  invalidateCourseContentCache,
   isSupabaseNetworkError,
   isSupabasePermissionError,
   saveEnrollmentRequestResilient,
+  saveGlobalThemeSetting,
   saveUserProfileResilient,
   syncLearnerPlatformTimeToSupabase,
   updateEnrollmentRequestResilient,
@@ -28,13 +34,11 @@ import {
 import { LoginView } from './components/LoginView';
 import { TopBar, type NavItem } from './components/TopBar';
 import { SidebarNav } from './components/SidebarNav';
-import { AdminDashboard, type AdminTab } from './components/AdminDashboard';
+import type { AdminTab } from './components/AdminDashboard';
 import { LearnerView, type LearnerTab } from './components/LearnerView';
-import { CourseModal } from './components/CourseModal';
 import { AffectationModal } from './components/AffectationModal';
 import { SessionModal } from './components/SessionModal';
 import { NotificationPanel } from './components/NotificationPanel';
-import { CoursePlayerView } from './components/CoursePlayerView';
 import { APP_STRINGS, type AppLanguage } from './lib/i18n';
 import {
   mergeProfileWithLocalExternalMeta,
@@ -53,7 +57,28 @@ import {
   mergeRequestWithWorkflowMeta,
   normalizeCourseNotificationSettings,
 } from './lib/managerWorkflow';
-import { useRef } from 'react';
+import {
+  getSavedAdminPersonalTheme,
+  getSavedReducedMotion,
+  getSavedSeasonalTheme,
+  resolveEffectiveTheme,
+  saveAdminPersonalTheme,
+  saveReducedMotion,
+  type AdminPersonalTheme,
+  type SeasonalThemeId,
+} from './lib/platformThemes';
+import { ThemeOverlay } from './components/ThemeOverlay';
+import { ThemeSelectorModal } from './components/ThemeSelectorModal';
+
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
+const CourseModal = lazy(() =>
+  import('./components/CourseModal').then((m) => ({ default: m.CourseModal }))
+);
+const CoursePlayerView = lazy(() =>
+  import('./components/CoursePlayerView').then((m) => ({ default: m.CoursePlayerView }))
+);
 
 export default function App() {
   const [user, setUser] = useState<UserSession | null>(() => {
@@ -100,6 +125,19 @@ export default function App() {
   const [notifLoading, setNotifLoading] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [lang, setLang] = useState<AppLanguage>('fr');
+  const [globalTheme, setGlobalTheme] = useState<SeasonalThemeId>(() =>
+    getSavedSeasonalTheme()
+  );
+  const [adminPersonalTheme, setAdminPersonalTheme] = useState<AdminPersonalTheme>(() =>
+    getSavedAdminPersonalTheme()
+  );
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
+    getSavedReducedMotion()
+  );
+  const [themeModalOpen, setThemeModalOpen] = useState(false);
+  const [needsSettingsSql, setNeedsSettingsSql] = useState(false);
+  const [themeSyncNotice, setThemeSyncNotice] = useState<string | null>(null);
+  const [hydratingCourseId, setHydratingCourseId] = useState<number | null>(null);
 
   // Modals & Player
   const [courseModalOpen, setCourseModalOpen] = useState(false);
@@ -117,12 +155,15 @@ export default function App() {
   const timeTrackerRef = useRef<{
     lastTickAt: number;
     pendingSyncSeconds: number;
+    syncThresholdSeconds: number;
     sessionKeyMarked: string;
   }>({
     lastTickAt: Date.now(),
     pendingSyncSeconds: 0,
+    syncThresholdSeconds: 60 + Math.floor(Math.random() * 20),
     sessionKeyMarked: '',
   });
+  const loadInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
 
   const loadAllData = useCallback(async (activeUser: UserSession | null) => {
     if (!activeUser) return;
@@ -130,185 +171,347 @@ export default function App() {
       setConnectionError(SUPABASE_CONFIG_ERROR);
       return;
     }
-    setLoadingData(true);
-    setConnectionError(null);
-    setNeedsSqlPermissions(false);
 
-    try {
-      const [coursesRes, enrollmentsRes, profilesRes, progressRes] = await Promise.all([
-        supabaseClient.from('courses').select('*').order('id', { ascending: true }),
-        supabaseClient.from('enrollments').select(`
-          id, user_id, course_id, groupe, date_debut, date_fin,
-          profiles:user_id (full_name, matricule, bu, fonction)
-        `),
-        supabaseClient.from('profiles').select('*').order('full_name', { ascending: true }),
-        supabaseClient.from('progress').select('*').order('completed_at', { ascending: false }),
-      ]);
+    const requestKey = `${activeUser.username.toLowerCase()}__${activeUser.role}`;
+    if (loadInFlightRef.current && loadInFlightRef.current.key === requestKey) {
+      return loadInFlightRef.current.promise;
+    }
 
-      const firstError =
-        coursesRes.error || enrollmentsRes.error || profilesRes.error || progressRes.error;
-      if (firstError) {
-        setConnectionError(formatSupabaseError(firstError.message));
-        const isPerm = isSupabasePermissionError(firstError.message);
-        if (isPerm) setNeedsSqlPermissions(true);
-        if (
-          isPerm ||
-          isSupabaseNetworkError(firstError.message) ||
-          firstError.message.toLowerCase().includes('invalid api key')
-        ) {
-          return;
+    const task = (async () => {
+      setLoadingData(true);
+      setConnectionError(null);
+      setNeedsSqlPermissions(false);
+
+      try {
+        // Synchronise toujours le thème global défini par l'Admin
+        const themeRes = await fetchGlobalThemeSetting();
+        setGlobalTheme(themeRes.theme);
+        if (themeRes.needsSql) {
+          setNeedsSettingsSql(true);
         }
-      }
 
-      const loadedCourses: Course[] = (
-        (coursesRes.data as Course[] | null) || []
-      ).map((c) => mergeCourseWithNotificationSettings(c));
-      const loadedProfiles: Profile[] = (
-        (profilesRes.data as Profile[] | null) || []
-      ).map((p) =>
-        mergeProfileWithManagerMeta(
-          mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(p))
-        )
-      );
-      const loadedProgress: ProgressRecord[] = (progressRes.data as ProgressRecord[] | null) || [];
+        const isLearnerOnly = activeUser.role === 'apprenant';
 
-      // Groupes
-      const groupsMap: Record<string, EnrollmentGroup> = {};
-      ((enrollmentsRes.data as Array<Record<string, unknown>> | null) || []).forEach((g) => {
-        const key = `${String(g.groupe)}__${String(g.course_id)}`;
-        if (!groupsMap[key]) {
-          groupsMap[key] = {
-            id: Number(g.id),
-            nom: String(g.groupe || 'Groupe'),
-            coursId: Number(g.course_id),
-            dateDebut: String(g.date_debut || ''),
-            dateFin: String(g.date_fin || ''),
-            participants: [],
-          };
-        }
-        const prof = g.profiles as Record<string, unknown> | null;
-        if (prof) {
-          groupsMap[key].participants.push({
-            user_id: String(g.user_id),
-            nom: String(prof.full_name || ''),
-            matricule: prof.matricule ? String(prof.matricule) : undefined,
-            bu: prof.bu ? String(prof.bu) : undefined,
-            fonction: prof.fonction ? String(prof.fonction) : undefined,
-          });
-        }
-      });
-      setGroups(Object.values(groupsMap));
-      // User specific enrollments & progress (auto-provisionne la fiche profil si absente)
-      let currentProfile = loadedProfiles.find(
-        (p) =>
-          p.username === activeUser.username ||
-          (activeUser.username === 'admin' && p.username === 'admin.test') ||
-          (activeUser.username === 'test1' && p.username === 'test')
-      );
-      if (!currentProfile && !firstError) {
-        const { profile: ensured } = await ensureUserProfile(activeUser);
-        if (ensured) {
-          currentProfile = mergeProfileWithManagerMeta(
-            mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(ensured as Profile))
-          );
-          if (!loadedProfiles.some((p) => p.id === currentProfile?.id)) {
-            loadedProfiles.push(currentProfile);
-          }
-        }
-      }
-      setProfiles(loadedProfiles);
-      setProgressList(loadedProgress);
+        if (isLearnerOnly) {
+          // Mode haute concurrence (500+ apprenants simultanés) :
+          // Chaque apprenant ne charge QUE les métadonnées légères des cours et SES propres lignes.
+          const [coursesRes, ensuredRes] = await Promise.all([
+            fetchCoursesLightweight(),
+            ensureUserProfile(activeUser),
+          ]);
 
-      if (currentProfile) {
-        setUser((prev) => {
-          if (!prev) return prev;
-          const nextUser: UserSession = {
-            ...prev,
-            email: currentProfile?.email ?? prev.email ?? null,
-            manager_id: currentProfile?.manager_id ?? prev.manager_id ?? null,
-            manager_username: currentProfile?.manager_username ?? prev.manager_username ?? null,
-            user_type: currentProfile?.user_type ?? prev.user_type,
-            company_name: currentProfile?.company_name ?? prev.company_name ?? null,
-            access_start_date:
-              currentProfile?.access_start_date ?? prev.access_start_date ?? null,
-            access_end_date: currentProfile?.access_end_date ?? prev.access_end_date ?? null,
-            extension_days: currentProfile?.extension_days ?? prev.extension_days ?? 0,
-            extension_until: currentProfile?.extension_until ?? prev.extension_until ?? null,
-            extension_reason: currentProfile?.extension_reason ?? prev.extension_reason ?? null,
-            time_spent_seconds:
-              currentProfile?.time_spent_seconds ?? prev.time_spent_seconds ?? 0,
-            last_active_at: currentProfile?.last_active_at ?? prev.last_active_at ?? null,
-          };
-          const same =
-            prev.email === nextUser.email &&
-            prev.manager_id === nextUser.manager_id &&
-            prev.manager_username === nextUser.manager_username &&
-            prev.user_type === nextUser.user_type &&
-            prev.company_name === nextUser.company_name &&
-            prev.access_start_date === nextUser.access_start_date &&
-            prev.access_end_date === nextUser.access_end_date &&
-            prev.extension_days === nextUser.extension_days &&
-            prev.extension_until === nextUser.extension_until &&
-            prev.extension_reason === nextUser.extension_reason &&
-            prev.time_spent_seconds === nextUser.time_spent_seconds;
-          if (!same) {
-            try {
-              sessionStorage.setItem('sessionUser', JSON.stringify(nextUser));
-            } catch {
-              // ignore
+          const firstError =
+            coursesRes.error || (ensuredRes.error ? { message: ensuredRes.error } : null);
+          if (firstError) {
+            setConnectionError(formatSupabaseError(firstError.message));
+            const isPerm = isSupabasePermissionError(firstError.message);
+            if (isPerm) setNeedsSqlPermissions(true);
+            if (
+              isPerm ||
+              isSupabaseNetworkError(firstError.message) ||
+              firstError.message.toLowerCase().includes('invalid api key')
+            ) {
+              return;
             }
           }
-          return same ? prev : nextUser;
-        });
-      }
 
-      if (currentProfile) {
-        const [myEnrollRes, myReqRes] = await Promise.all([
-          supabaseClient
-            .from('enrollments')
-            .select('course_id')
-            .eq('user_id', currentProfile.id),
-          supabaseClient
-            .from('enrollment_requests')
-            .select('course_id')
-            .eq('user_id', currentProfile.id)
-            .eq('status', 'pending'),
+          const loadedCourses: Course[] = (coursesRes.data || []).map((c) =>
+            mergeCourseWithNotificationSettings(c)
+          );
+
+          const rawProfile = ensuredRes.profile as Profile | null;
+          const currentProfile = rawProfile
+            ? mergeProfileWithManagerMeta(
+                mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(rawProfile))
+              )
+            : null;
+
+          const learnerProfiles: Profile[] = currentProfile ? [currentProfile] : [];
+          if (currentProfile?.manager_id || currentProfile?.manager_username) {
+            const mgrQuery = currentProfile.manager_id
+              ? supabaseClient
+                  .from('profiles')
+                  .select('id, username, full_name, role, email')
+                  .eq('id', currentProfile.manager_id)
+                  .maybeSingle()
+              : supabaseClient
+                  .from('profiles')
+                  .select('id, username, full_name, role, email')
+                  .ilike('username', String(currentProfile.manager_username).trim())
+                  .maybeSingle();
+            const { data: mgrRow } = await mgrQuery;
+            if (mgrRow && (mgrRow as Profile).id !== currentProfile.id) {
+              learnerProfiles.push(mgrRow as Profile);
+            }
+          }
+
+          setGroups([]);
+          setProfiles(learnerProfiles);
+
+          if (currentProfile) {
+            setUser((prev) => {
+              if (!prev) return prev;
+              const nextUser: UserSession = {
+                ...prev,
+                email: currentProfile.email ?? prev.email ?? null,
+                manager_id: currentProfile.manager_id ?? prev.manager_id ?? null,
+                manager_username:
+                  currentProfile.manager_username ?? prev.manager_username ?? null,
+                user_type: currentProfile.user_type ?? prev.user_type,
+                company_name: currentProfile.company_name ?? prev.company_name ?? null,
+                access_start_date:
+                  currentProfile.access_start_date ?? prev.access_start_date ?? null,
+                access_end_date:
+                  currentProfile.access_end_date ?? prev.access_end_date ?? null,
+                extension_days: currentProfile.extension_days ?? prev.extension_days ?? 0,
+                extension_until:
+                  currentProfile.extension_until ?? prev.extension_until ?? null,
+                extension_reason:
+                  currentProfile.extension_reason ?? prev.extension_reason ?? null,
+                time_spent_seconds:
+                  currentProfile.time_spent_seconds ?? prev.time_spent_seconds ?? 0,
+                last_active_at:
+                  currentProfile.last_active_at ?? prev.last_active_at ?? null,
+              };
+              const same =
+                prev.email === nextUser.email &&
+                prev.manager_id === nextUser.manager_id &&
+                prev.manager_username === nextUser.manager_username &&
+                prev.user_type === nextUser.user_type &&
+                prev.company_name === nextUser.company_name &&
+                prev.access_start_date === nextUser.access_start_date &&
+                prev.access_end_date === nextUser.access_end_date &&
+                prev.extension_days === nextUser.extension_days &&
+                prev.extension_until === nextUser.extension_until &&
+                prev.extension_reason === nextUser.extension_reason &&
+                prev.time_spent_seconds === nextUser.time_spent_seconds;
+              if (!same) {
+                try {
+                  sessionStorage.setItem('sessionUser', JSON.stringify(nextUser));
+                } catch {
+                  // ignore
+                }
+              }
+              return same ? prev : nextUser;
+            });
+
+            const [myEnrollRes, myReqRes, myProgRes] = await Promise.all([
+              supabaseClient
+                .from('enrollments')
+                .select('course_id')
+                .eq('user_id', currentProfile.id),
+              supabaseClient
+                .from('enrollment_requests')
+                .select('course_id')
+                .eq('user_id', currentProfile.id)
+                .eq('status', 'pending'),
+              supabaseClient
+                .from('progress')
+                .select('*')
+                .eq('user_id', currentProfile.id)
+                .order('completed_at', { ascending: false }),
+            ]);
+
+            const myProgress = (myProgRes.data as ProgressRecord[] | null) || [];
+            setProgressList(myProgress);
+            setLearnerProgress(myProgress);
+            setUserEnrollments(
+              ((myEnrollRes.data as Array<{ course_id: number }> | null) || []).map(
+                (e) => e.course_id
+              )
+            );
+            setUserPendingRequests(
+              ((myReqRes.data as Array<{ course_id: number }> | null) || []).map(
+                (r) => r.course_id
+              )
+            );
+            loadedCourses.forEach((c) => {
+              const match = myProgress.find((p) => p.course_id === c.id);
+              if (match) {
+                c.progress = match.completed ? 100 : 0;
+                c.score = match.score ?? null;
+              }
+            });
+          } else {
+            setProgressList([]);
+            setUserEnrollments([]);
+            setUserPendingRequests([]);
+            setLearnerProgress([]);
+          }
+
+          setCourses(loadedCourses);
+          return;
+        }
+
+        // Mode Gestion (Admin / Formateur / Manager) : colonnes allégées sans blobs HTML/vidéos ni mots de passe
+        const [coursesRes, enrollmentsRes, profilesRes, progressRes] = await Promise.all([
+          fetchCoursesLightweight(),
+          supabaseClient.from('enrollments').select(`
+            id, user_id, course_id, groupe, date_debut, date_fin,
+            profiles:user_id (full_name, matricule, bu, fonction)
+          `),
+          fetchProfilesLightweight(),
+          supabaseClient.from('progress').select('*').order('completed_at', { ascending: false }),
         ]);
 
-        setUserEnrollments(
-          ((myEnrollRes.data as Array<{ course_id: number }> | null) || []).map(
-            (e) => e.course_id
-          )
-        );
-        setUserPendingRequests(
-          ((myReqRes.data as Array<{ course_id: number }> | null) || []).map(
-            (r) => r.course_id
-          )
-        );
+        const firstError =
+          coursesRes.error || enrollmentsRes.error || profilesRes.error || progressRes.error;
+        if (firstError) {
+          setConnectionError(formatSupabaseError(firstError.message));
+          const isPerm = isSupabasePermissionError(firstError.message);
+          if (isPerm) setNeedsSqlPermissions(true);
+          if (
+            isPerm ||
+            isSupabaseNetworkError(firstError.message) ||
+            firstError.message.toLowerCase().includes('invalid api key')
+          ) {
+            return;
+          }
+        }
 
-        const myProgress = loadedProgress.filter((p) => p.user_id === currentProfile.id);
-        setLearnerProgress(myProgress);
-        loadedCourses.forEach((c) => {
-          const match = myProgress.find((p) => p.course_id === c.id);
-          if (match) {
-            c.progress = match.completed ? 100 : 0;
-            c.score = match.score ?? null;
+        const loadedCourses: Course[] = (coursesRes.data || []).map((c) =>
+          mergeCourseWithNotificationSettings(c)
+        );
+        const loadedProfiles: Profile[] = (
+          (profilesRes.data as unknown as Profile[] | null) || []
+        ).map((p) =>
+          mergeProfileWithManagerMeta(
+            mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(p))
+          )
+        );
+        const loadedProgress: ProgressRecord[] =
+          (progressRes.data as ProgressRecord[] | null) || [];
+
+        const groupsMap: Record<string, EnrollmentGroup> = {};
+        ((enrollmentsRes.data as Array<Record<string, unknown>> | null) || []).forEach((g) => {
+          const key = `${String(g.groupe)}__${String(g.course_id)}`;
+          if (!groupsMap[key]) {
+            groupsMap[key] = {
+              id: Number(g.id),
+              nom: String(g.groupe || 'Groupe'),
+              coursId: Number(g.course_id),
+              dateDebut: String(g.date_debut || ''),
+              dateFin: String(g.date_fin || ''),
+              participants: [],
+            };
+          }
+          const prof = g.profiles as Record<string, unknown> | null;
+          if (prof) {
+            groupsMap[key].participants.push({
+              user_id: String(g.user_id),
+              nom: String(prof.full_name || ''),
+              matricule: prof.matricule ? String(prof.matricule) : undefined,
+              bu: prof.bu ? String(prof.bu) : undefined,
+              fonction: prof.fonction ? String(prof.fonction) : undefined,
+            });
           }
         });
-      } else {
-        setUserEnrollments([]);
-        setUserPendingRequests([]);
-        setLearnerProgress([]);
-      }
+        setGroups(Object.values(groupsMap));
 
-      setCourses(loadedCourses);
+        const activeU = activeUser.username.trim().toLowerCase();
+        let currentProfile = loadedProfiles.find(
+          (p) =>
+            (p.username || '').trim().toLowerCase() === activeU ||
+            (p.email && p.email.trim().toLowerCase() === activeU) ||
+            (activeU === 'admin' && (p.username || '').toLowerCase() === 'admin.test') ||
+            (activeU === 'test1' && (p.username || '').toLowerCase() === 'test')
+        );
+        if (!currentProfile && !firstError) {
+          const { profile: ensured } = await ensureUserProfile(activeUser);
+          if (ensured) {
+            currentProfile = mergeProfileWithManagerMeta(
+              mergeProfileWithTimeMeta(mergeProfileWithLocalExternalMeta(ensured as Profile))
+            );
+            if (!loadedProfiles.some((p) => p.id === currentProfile?.id)) {
+              loadedProfiles.push(currentProfile);
+            }
+          }
+        }
+        setProfiles(loadedProfiles);
+        setProgressList(loadedProgress);
 
-      // Pending notifications for admin, formateur & manager
-      if (
-        activeUser.role === 'admin' ||
-        activeUser.role === 'formateur' ||
-        activeUser.role === 'manager'
-      ) {
+        if (currentProfile) {
+          setUser((prev) => {
+            if (!prev) return prev;
+            const nextUser: UserSession = {
+              ...prev,
+              email: currentProfile?.email ?? prev.email ?? null,
+              manager_id: currentProfile?.manager_id ?? prev.manager_id ?? null,
+              manager_username: currentProfile?.manager_username ?? prev.manager_username ?? null,
+              user_type: currentProfile?.user_type ?? prev.user_type,
+              company_name: currentProfile?.company_name ?? prev.company_name ?? null,
+              access_start_date:
+                currentProfile?.access_start_date ?? prev.access_start_date ?? null,
+              access_end_date: currentProfile?.access_end_date ?? prev.access_end_date ?? null,
+              extension_days: currentProfile?.extension_days ?? prev.extension_days ?? 0,
+              extension_until: currentProfile?.extension_until ?? prev.extension_until ?? null,
+              extension_reason: currentProfile?.extension_reason ?? prev.extension_reason ?? null,
+              time_spent_seconds:
+                currentProfile?.time_spent_seconds ?? prev.time_spent_seconds ?? 0,
+              last_active_at: currentProfile?.last_active_at ?? prev.last_active_at ?? null,
+            };
+            const same =
+              prev.email === nextUser.email &&
+              prev.manager_id === nextUser.manager_id &&
+              prev.manager_username === nextUser.manager_username &&
+              prev.user_type === nextUser.user_type &&
+              prev.company_name === nextUser.company_name &&
+              prev.access_start_date === nextUser.access_start_date &&
+              prev.access_end_date === nextUser.access_end_date &&
+              prev.extension_days === nextUser.extension_days &&
+              prev.extension_until === nextUser.extension_until &&
+              prev.extension_reason === nextUser.extension_reason &&
+              prev.time_spent_seconds === nextUser.time_spent_seconds;
+            if (!same) {
+              try {
+                sessionStorage.setItem('sessionUser', JSON.stringify(nextUser));
+              } catch {
+                // ignore
+              }
+            }
+            return same ? prev : nextUser;
+          });
+
+          const [myEnrollRes, myReqRes] = await Promise.all([
+            supabaseClient
+              .from('enrollments')
+              .select('course_id')
+              .eq('user_id', currentProfile.id),
+            supabaseClient
+              .from('enrollment_requests')
+              .select('course_id')
+              .eq('user_id', currentProfile.id)
+              .eq('status', 'pending'),
+          ]);
+
+          setUserEnrollments(
+            ((myEnrollRes.data as Array<{ course_id: number }> | null) || []).map(
+              (e) => e.course_id
+            )
+          );
+          setUserPendingRequests(
+            ((myReqRes.data as Array<{ course_id: number }> | null) || []).map(
+              (r) => r.course_id
+            )
+          );
+
+          const myProgress = loadedProgress.filter((p) => p.user_id === currentProfile.id);
+          setLearnerProgress(myProgress);
+          loadedCourses.forEach((c) => {
+            const match = myProgress.find((p) => p.course_id === c.id);
+            if (match) {
+              c.progress = match.completed ? 100 : 0;
+              c.score = match.score ?? null;
+            }
+          });
+        } else {
+          setUserEnrollments([]);
+          setUserPendingRequests([]);
+          setLearnerProgress([]);
+        }
+
+        setCourses(loadedCourses);
+
         const { data: reqData } = await supabaseClient
           .from('enrollment_requests')
           .select(
@@ -332,26 +535,65 @@ export default function App() {
               })
             : hydrated;
         setPendingRequests(visibleRequests);
+      } finally {
+        setLoadingData(false);
+        loadInFlightRef.current = null;
       }
-    } finally {
-      setLoadingData(false);
-    }
+    })();
+
+    loadInFlightRef.current = { key: requestKey, promise: task };
+    return task;
   }, []);
 
   useEffect(() => {
     if (user) {
       void loadAllData(user);
     }
-  }, [user, loadAllData]);
+  }, [user?.username, user?.role, loadAllData]);
+
+  // Synchronisation périodique du thème global sur toutes les sessions actives (sans pic simultané)
+  useEffect(() => {
+    let lastSyncAt = Date.now();
+    const syncGlobalThemeNow = async (force = false) => {
+      const res = await fetchGlobalThemeSetting(force);
+      setGlobalTheme(res.theme);
+      if (res.needsSql) setNeedsSettingsSql(true);
+    };
+
+    void syncGlobalThemeNow(false);
+
+    const jitterMs = 85_000 + Math.floor(Math.random() * 25_000);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        lastSyncAt = Date.now();
+        void syncGlobalThemeNow(true);
+      }
+    }, jitterMs);
+
+    const handleVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastSyncAt > 45_000) {
+        lastSyncAt = Date.now();
+        void syncGlobalThemeNow(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisible);
+    };
+  }, []);
 
   // Compteur de temps d'occupation sur la plateforme (apprenants / espace apprenant)
   const activeProfileMatch = user
-    ? profiles.find(
-        (p) =>
-          p.username === user.username ||
-          (user.username === 'admin' && p.username === 'admin.test') ||
-          (user.username === 'test1' && p.username === 'test')
-      ) || null
+    ? profiles.find((p) => {
+        const uLower = user.username.trim().toLowerCase();
+        return (
+          (p.username || '').trim().toLowerCase() === uLower ||
+          (p.email && p.email.trim().toLowerCase() === uLower) ||
+          (uLower === 'admin' && (p.username || '').toLowerCase() === 'admin.test') ||
+          (uLower === 'test1' && (p.username || '').toLowerCase() === 'test')
+        );
+      }) || null
     : null;
 
   const isTrackingLearnerTime = Boolean(
@@ -434,7 +676,7 @@ export default function App() {
       timeTrackerRef.current.pendingSyncSeconds += deltaSeconds;
       if (
         (forceRemoteSync && timeTrackerRef.current.pendingSyncSeconds > 0) ||
-        timeTrackerRef.current.pendingSyncSeconds >= 30
+        timeTrackerRef.current.pendingSyncSeconds >= timeTrackerRef.current.syncThresholdSeconds
       ) {
         timeTrackerRef.current.pendingSyncSeconds = 0;
         const courseSec = activeCourseId
@@ -495,6 +737,74 @@ export default function App() {
     );
     setLiveTimeStats({ totalSeconds: total, todaySeconds: local.todaySeconds });
   }, [user?.username, activeProfileMatch?.id, activeProfileMatch?.time_spent_seconds]);
+
+  const effectiveTheme = resolveEffectiveTheme({
+    globalTheme,
+    adminPersonalTheme,
+    userRole: user?.role ?? null,
+    workspaceMode,
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('dark', effectiveTheme === 'dark');
+    root.setAttribute('data-platform-theme', effectiveTheme);
+    return () => {
+      root.classList.remove('dark');
+    };
+  }, [effectiveTheme]);
+
+  const handleSelectGlobalTheme = async (nextTheme: SeasonalThemeId) => {
+    if (user?.role !== 'admin') return;
+    setGlobalTheme(nextTheme);
+    setThemeSyncNotice('Diffusion du thème global en cours...');
+    const res = await saveGlobalThemeSetting(nextTheme);
+    if (res.needsSql) {
+      setNeedsSettingsSql(true);
+      setThemeSyncNotice(
+        'Thème activé sur ce navigateur. Exécutez le script SQL ci-dessus pour le diffuser à tous les autres PC.'
+      );
+    } else if (res.error) {
+      setThemeSyncNotice(`Thème enregistré localement (${res.error}).`);
+    } else {
+      setNeedsSettingsSql(false);
+      setThemeSyncNotice(
+        'Thème global diffusé à toutes les sessions actives (Formateurs, Managers et Apprenants).'
+      );
+    }
+  };
+
+  const handleSelectAdminPersonalTheme = (pref: AdminPersonalTheme) => {
+    if (user?.role !== 'admin') return;
+    setAdminPersonalTheme(pref);
+    saveAdminPersonalTheme(pref);
+  };
+
+  const handleToggleReducedMotion = (reduced: boolean) => {
+    setReducedMotion(reduced);
+    saveReducedMotion(reduced);
+  };
+
+  const openCourseForPlay = async (course: Course, previewOnly: boolean) => {
+    setHydratingCourseId(course.id);
+    try {
+      const fullCourse = await hydrateCourseFullContent(course);
+      setPlayingCourse({ course: fullCourse, previewOnly });
+    } finally {
+      setHydratingCourseId(null);
+    }
+  };
+
+  const openCourseForEdit = async (course: Course) => {
+    setHydratingCourseId(course.id);
+    try {
+      const fullCourse = await hydrateCourseFullContent(course);
+      setEditingCourse(fullCourse);
+      setCourseModalOpen(true);
+    } finally {
+      setHydratingCourseId(null);
+    }
+  };
 
   const handleLogin = (loggedUser: UserSession) => {
     sessionStorage.setItem('sessionUser', JSON.stringify(loggedUser));
@@ -677,6 +987,7 @@ export default function App() {
 
   const handleDeleteCourse = async (courseId: number) => {
     await supabaseClient.from('courses').delete().eq('id', courseId);
+    invalidateCourseContentCache(courseId);
     setCourses((prev) => prev.filter((c) => c.id !== courseId));
   };
 
@@ -879,25 +1190,40 @@ export default function App() {
   };
 
   if (!user) {
-    return <LoginView onLogin={handleLogin} />;
+    return (
+      <LoginView
+        onLogin={handleLogin}
+        seasonalTheme={globalTheme}
+        reducedMotion={reducedMotion}
+      />
+    );
   }
 
   if (playingCourse) {
     return (
-      <CoursePlayerView
-        course={playingCourse.course}
-        user={user}
-        previewOnly={playingCourse.previewOnly}
-        onBack={() => setPlayingCourse(null)}
-        onCompleted={async () => {
-          await loadAllData(user);
-        }}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex items-center justify-center bg-[#f6f9fa] text-sm text-[#4b626d]">
+            Chargement du lecteur de cours...
+          </div>
+        }
+      >
+        <CoursePlayerView
+          course={playingCourse.course}
+          user={user}
+          previewOnly={playingCourse.previewOnly}
+          onBack={() => setPlayingCourse(null)}
+          onCompleted={async () => {
+            await loadAllData(user);
+          }}
+        />
+      </Suspense>
     );
   }
 
   const str = APP_STRINGS[lang];
   const isManagerRole = user.role === 'manager';
+  const canChangeTheme = user.role === 'admin' && workspaceMode === 'admin';
   const canManage =
     user.role === 'admin' || user.role === 'formateur' || isManagerRole;
   const adminNav: NavItem[] = isManagerRole
@@ -927,7 +1253,9 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex bg-[#f6f9fa]">
+    <div className="min-h-screen flex bg-[#f6f9fa] dark:bg-[#0c161b] relative">
+      <ThemeOverlay theme={effectiveTheme} reducedMotion={reducedMotion} />
+
       <SidebarNav
         user={user}
         navItems={workspaceMode === 'admin' ? adminNav : learnerNav}
@@ -959,6 +1287,15 @@ export default function App() {
         onCloseMobile={() => setMobileMenuOpen(false)}
         lang={lang}
         hasDbError={Boolean(connectionError)}
+        activeTheme={effectiveTheme}
+        canChangeTheme={canChangeTheme}
+        onOpenThemeModal={() => {
+          if (canChangeTheme) {
+            setThemeSyncNotice(null);
+            setThemeModalOpen(true);
+          }
+        }}
+        reducedMotion={reducedMotion}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -984,6 +1321,15 @@ export default function App() {
           onLogout={handleLogout}
           lang={lang}
           onToggleLang={() => setLang((l) => (l === 'fr' ? 'en' : 'fr'))}
+          activeTheme={effectiveTheme}
+          canChangeTheme={canChangeTheme}
+          onOpenThemeModal={() => {
+            if (canChangeTheme) {
+              setThemeSyncNotice(null);
+              setThemeModalOpen(true);
+            }
+          }}
+          reducedMotion={reducedMotion}
         />
 
         <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 py-7 space-y-6">
@@ -1032,43 +1378,56 @@ export default function App() {
           </div>
         )}
 
+        {hydratingCourseId !== null && (
+          <div className="bg-[#effaf8] dark:bg-[#163138] border border-[#cceae5] dark:border-[#25555a] rounded-xl px-4 py-2.5 text-xs font-semibold text-[#087c78] dark:text-[#4dd0c8]">
+            Chargement du contenu complet de la formation...
+          </div>
+        )}
+
         {loadingData && courses.length === 0 ? (
           <div className="bg-white border border-[#dce7e9] rounded-xl p-10 text-center text-sm text-[#6f7d81]">
             Chargement des données de la plateforme...
           </div>
         ) : workspaceMode === 'admin' ? (
-          <AdminDashboard
-            activeTab={effectiveAdminTab}
-            globalSegment={globalSegment}
-            onChangeGlobalSegment={setGlobalSegment}
-            userName={user.name}
-            userRole={user.role}
-            currentUserUsername={user.username}
-            lang={lang}
-            courses={courses}
-            groups={groups}
-            profiles={profiles}
-            progressList={progressList}
-            onNavigateTab={(tab) => setAdminTab(tab)}
-            onAddCourse={() => {
-              setEditingCourse(null);
-              setCourseModalOpen(true);
-            }}
-            onEditCourse={(course) => {
-              setEditingCourse(course);
-              setCourseModalOpen(true);
-            }}
-            onPreviewCourse={(course) =>
-              setPlayingCourse({ course, previewOnly: true })
+          <Suspense
+            fallback={
+              <div className="bg-white border border-[#dce7e9] rounded-xl p-10 text-center text-sm text-[#6f7d81]">
+                Chargement de l&apos;espace de gestion...
+              </div>
             }
-            onAssignCourse={(course) => setAssignCourse(course)}
-            onOpenSessions={(course) => setSessionCourse(course)}
-            onDeleteCourse={handleDeleteCourse}
-            onImportUsersCsv={handleImportUsersCsv}
-            onDeleteProfile={handleDeleteProfile}
-            onDeleteAllProfiles={handleDeleteAllProfiles}
-            onRefreshData={() => loadAllData(user)}
-          />
+          >
+            <AdminDashboard
+              activeTab={effectiveAdminTab}
+              globalSegment={globalSegment}
+              onChangeGlobalSegment={setGlobalSegment}
+              userName={user.name}
+              userRole={user.role}
+              currentUserUsername={user.username}
+              lang={lang}
+              courses={courses}
+              groups={groups}
+              profiles={profiles}
+              progressList={progressList}
+              onNavigateTab={(tab) => setAdminTab(tab)}
+              onAddCourse={() => {
+                setEditingCourse(null);
+                setCourseModalOpen(true);
+              }}
+              onEditCourse={(course) => {
+                void openCourseForEdit(course);
+              }}
+              onPreviewCourse={(course) => {
+                void openCourseForPlay(course, true);
+              }}
+              onAssignCourse={(course) => setAssignCourse(course)}
+              onOpenSessions={(course) => setSessionCourse(course)}
+              onDeleteCourse={handleDeleteCourse}
+              onImportUsersCsv={handleImportUsersCsv}
+              onDeleteProfile={handleDeleteProfile}
+              onDeleteAllProfiles={handleDeleteAllProfiles}
+              onRefreshData={() => loadAllData(user)}
+            />
+          </Suspense>
         ) : (
           <LearnerView
             activeTab={learnerTab}
@@ -1082,41 +1441,45 @@ export default function App() {
             platformTimeSeconds={liveTimeStats.totalSeconds}
             todayTimeSeconds={liveTimeStats.todaySeconds}
             onNavigateTab={(tab) => setLearnerTab(tab)}
-            onLaunchCourse={(course) =>
-              setPlayingCourse({ course, previewOnly: false })
-            }
+            onLaunchCourse={(course) => {
+              void openCourseForPlay(course, false);
+            }}
             onRequestEnrollment={handleRequestEnrollment}
           />
         )}
       </main>
 
-      <footer className="border-t border-[#e5ecee] bg-white/70 py-4 px-6 sm:px-8 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#71818a]">
+      <footer className="border-t border-[#e5ecee] dark:border-[#243b46] bg-white/70 dark:bg-[#132229]/80 py-4 px-6 sm:px-8 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#71818a]">
         <span>Connecteo Learning LMS</span>
         <span>© 2026 Connecteo — {str.tagline}</span>
       </footer>
       </div>
 
-      <CourseModal
-        open={courseModalOpen}
-        editingCourse={editingCourse}
-        existingCourses={courses}
-        createdByName={user.name}
-        onClose={() => {
-          setCourseModalOpen(false);
-          setEditingCourse(null);
-        }}
-        onSaved={async (savedCourse, action) => {
-          await loadAllData(user);
-          if (action === 'save_quit' || action === 'publish') {
-            setCourseModalOpen(false);
-            setEditingCourse(null);
-          } else if (action === 'publish_assign') {
-            setCourseModalOpen(false);
-            setEditingCourse(null);
-            if (savedCourse) setAssignCourse(savedCourse);
-          }
-        }}
-      />
+      {courseModalOpen && (
+        <Suspense fallback={null}>
+          <CourseModal
+            open={courseModalOpen}
+            editingCourse={editingCourse}
+            existingCourses={courses}
+            createdByName={user.name}
+            onClose={() => {
+              setCourseModalOpen(false);
+              setEditingCourse(null);
+            }}
+            onSaved={async (savedCourse, action) => {
+              await loadAllData(user);
+              if (action === 'save_quit' || action === 'publish') {
+                setCourseModalOpen(false);
+                setEditingCourse(null);
+              } else if (action === 'publish_assign') {
+                setCourseModalOpen(false);
+                setEditingCourse(null);
+                if (savedCourse) setAssignCourse(savedCourse);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       <AffectationModal
         course={assignCourse}
@@ -1149,6 +1512,23 @@ export default function App() {
         onClose={() => setNotifOpen(false)}
         onAction={handleNotifAction}
       />
+
+      {canChangeTheme && (
+        <ThemeSelectorModal
+          open={themeModalOpen}
+          userRole={user.role}
+          workspaceMode={workspaceMode}
+          globalTheme={globalTheme}
+          adminPersonalTheme={adminPersonalTheme}
+          reducedMotion={reducedMotion}
+          needsSettingsSql={needsSettingsSql}
+          syncNotice={themeSyncNotice}
+          onSelectGlobalTheme={handleSelectGlobalTheme}
+          onSelectAdminPersonalTheme={handleSelectAdminPersonalTheme}
+          onToggleReducedMotion={handleToggleReducedMotion}
+          onClose={() => setThemeModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

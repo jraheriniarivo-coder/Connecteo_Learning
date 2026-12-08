@@ -17,6 +17,8 @@ import {
 import type { UserSession } from '../types';
 import type { NavItem } from './TopBar';
 import { APP_STRINGS, getInitials, type AppLanguage } from '../lib/i18n';
+import { getThemeMeta, type PlatformThemeId } from '../lib/platformThemes';
+import { ThemeAnimatedEmblem } from './ThemeOverlay';
 
 interface SidebarNavProps {
   user: UserSession;
@@ -34,6 +36,10 @@ interface SidebarNavProps {
   onCloseMobile: () => void;
   lang: AppLanguage;
   hasDbError?: boolean;
+  activeTheme: PlatformThemeId;
+  canChangeTheme?: boolean;
+  onOpenThemeModal: () => void;
+  reducedMotion?: boolean;
 }
 
 const NAV_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -63,8 +69,13 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   onCloseMobile,
   lang,
   hasDbError = false,
+  activeTheme,
+  canChangeTheme = false,
+  onOpenThemeModal,
+  reducedMotion = false,
 }) => {
   const t = APP_STRINGS[lang];
+  const themeMeta = getThemeMeta(activeTheme);
   const initials = getInitials(user.name);
   const canManage =
     user.role === 'admin' || user.role === 'formateur' || user.role === 'manager';
@@ -82,7 +93,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       : t.switchToAdmin;
 
   const sidebarBody = (
-    <div className="h-full flex flex-col bg-white border-r border-[#e5ecee] px-4 pt-6 pb-4">
+    <div className="h-full flex flex-col bg-white dark:bg-[#132229] border-r border-[#e5ecee] dark:border-[#243b46] px-4 pt-6 pb-4">
       {/* Brand header */}
       <div className="flex items-center justify-between gap-2 px-2 pb-6 shrink-0">
         <a
@@ -232,19 +243,49 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         )}
       </div>
 
-      {/* Bottom status + user card + actions */}
-      <div className="mt-auto pt-4 space-y-3 shrink-0">
-        <div className="flex items-center gap-2.5 bg-[#f7fafb] border border-[#e5ecee] px-3 py-2.5 rounded-[10px]">
+      {/* Bottom theme (Admin uniquement) + status + user card + actions */}
+      <div className="mt-auto pt-4 space-y-2.5 shrink-0">
+        {canChangeTheme && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenThemeModal();
+              onCloseMobile();
+            }}
+            className="w-full flex items-center justify-between gap-2.5 bg-[#f7fafb] dark:bg-[#0f1d24] hover:bg-[#e8f8f6] dark:hover:bg-[#16333a] border border-[#e5ecee] dark:border-[#243b46] px-3 py-2 rounded-[10px] text-left transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2.5 min-w-0">
+              <ThemeAnimatedEmblem
+                theme={activeTheme}
+                size="sm"
+                animated={!reducedMotion}
+              />
+              <span className="min-w-0">
+                <strong className="block text-[11px] font-bold text-[#172b36] dark:text-[#e6f2f4] truncate">
+                  {themeMeta.label}
+                </strong>
+                <small className="block text-[10px] text-[#71818a] dark:text-[#95adb5] truncate">
+                  {themeMeta.periodLabel}
+                </small>
+              </span>
+            </span>
+            <span className="text-[10px] font-bold text-[#087c78] dark:text-[#4dd0c8] shrink-0">
+              Changer
+            </span>
+          </button>
+        )}
+
+        <div className="flex items-center gap-2.5 bg-[#f7fafb] dark:bg-[#0f1d24] border border-[#e5ecee] dark:border-[#243b46] px-3 py-2.5 rounded-[10px]">
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${
               hasDbError ? 'bg-[#e5a13b]' : 'bg-[#29a779]'
             }`}
           />
           <div className="min-w-0">
-            <strong className="block text-[11px] font-bold text-[#172b36] truncate">
+            <strong className="block text-[11px] font-bold text-[#172b36] dark:text-[#e6f2f4] truncate">
               {hasDbError ? t.supabaseWarning : t.supabaseConnected}
             </strong>
-            <small className="block text-[10px] text-[#71818a] truncate">
+            <small className="block text-[10px] text-[#71818a] dark:text-[#95adb5] truncate">
               {t.liveSync}
             </small>
           </div>
