@@ -1586,10 +1586,12 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                   {requestSuccessInfo.mailtoHref && (
                     <a
                       href={requestSuccessInfo.mailtoHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-[#087c78] hover:bg-[#065f5c] text-white font-bold"
                     >
                       <Mail className="w-4 h-4" />
-                      <span>Envoyer l&apos;e-mail de notification maintenant</span>
+                      <span>Envoyer l&apos;e-mail via Outlook 365</span>
                     </a>
                   )}
                 </div>

@@ -1430,7 +1430,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                           className="accent-[#00afa9]"
                         />
                         <Mail className="w-3.5 h-3.5 text-[#087c78]" />
-                        <span>Notification par e-mail</span>
+                        <span>Notification par e-mail (Outlook 365 Web)</span>
                       </label>
 
                       <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#243238] cursor-pointer">

@@ -37,6 +37,7 @@ export interface NotificationDispatchLog {
   channels: string[];
   recipients: string[];
   webhookDelivered?: boolean;
+  outlookWebHref?: string;
   mailtoHref?: string;
   createdAt: string;
 }
@@ -323,15 +324,46 @@ export function parseEmailList(raw?: string | null): string[] {
   );
 }
 
-export function buildMailtoHref(params: {
+export function buildOutlook365ComposeHref(params: {
   recipients: string[];
   subject: string;
   body: string;
 }): string {
   const to = params.recipients.filter((e) => e.includes('@')).join(',');
-  const encodedSubject = encodeURIComponent(params.subject);
-  const encodedBody = encodeURIComponent(params.body);
-  return `mailto:${to}?subject=${encodedSubject}&body=${encodedBody}`;
+  return `https://outlook.office.com/mail/deeplink/compose?to=${encodeURIComponent(
+    to
+  )}&subject=${encodeURIComponent(params.subject)}&body=${encodeURIComponent(
+    params.body
+  )}`;
+}
+
+export function buildMailtoHref(params: {
+  recipients: string[];
+  subject: string;
+  body: string;
+}): string {
+  return buildOutlook365ComposeHref(params);
+}
+
+function upgradeLegacyMailtoToOutlook365(rawHref?: string): string | undefined {
+  if (!rawHref) return undefined;
+  if (rawHref.startsWith('https://outlook.office.com/')) return rawHref;
+  if (!rawHref.startsWith('mailto:')) return rawHref;
+  try {
+    const withoutScheme = rawHref.slice('mailto:'.length);
+    const [toPart, queryPart = ''] = withoutScheme.split('?');
+    const params = new URLSearchParams(queryPart);
+    return buildOutlook365ComposeHref({
+      recipients: decodeURIComponent(toPart || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      subject: params.get('subject') || '',
+      body: params.get('body') || '',
+    });
+  } catch {
+    return 'https://outlook.office.com/mail/deeplink/compose';
+  }
 }
 
 export function getNotificationLogs(): NotificationDispatchLog[] {
@@ -340,7 +372,17 @@ export function getNotificationLogs(): NotificationDispatchLog[] {
     const raw = localStorage.getItem(NOTIFICATION_LOG_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as NotificationDispatchLog[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as NotificationDispatchLog[]).map((item) => {
+      const upgraded = upgradeLegacyMailtoToOutlook365(
+        item.outlookWebHref || item.mailtoHref
+      );
+      return {
+        ...item,
+        outlookWebHref: upgraded,
+        mailtoHref: upgraded,
+      };
+    });
   } catch {
     return [];
   }
@@ -435,8 +477,8 @@ export async function dispatchEnrollmentNotification(params: {
     `Accéder à la plateforme pour valider : ${platformUrl}`,
   ].filter(Boolean);
 
-  const mailtoHref = settings.notifyByEmail
-    ? buildMailtoHref({
+  const outlookWebHref = settings.notifyByEmail
+    ? buildOutlook365ComposeHref({
         recipients,
         subject,
         body: bodyLines.join('\n'),
@@ -493,14 +535,15 @@ export async function dispatchEnrollmentNotification(params: {
     channels,
     recipients,
     webhookDelivered,
-    mailtoHref,
+    outlookWebHref,
+    mailtoHref: outlookWebHref,
     createdAt: new Date().toISOString(),
   });
 
   return {
     channels,
     recipients,
-    mailtoHref,
+    mailtoHref: outlookWebHref,
     webhookDelivered,
   };
 }

@@ -48,7 +48,8 @@ ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS time_spent_second
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS last_active_at text;
 ALTER TABLE IF EXISTS public.progress ADD COLUMN IF NOT EXISTS time_spent_seconds integer DEFAULT 0;
 
--- Manager direct, email & circuit de validation/notifications
+-- Authentification multi-appareils & Manager direct, email & circuit de validation/notifications
+ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS password text;
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS email text;
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS manager_id text;
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS manager_username text;
@@ -246,7 +247,11 @@ export async function saveCourseResilient(
 export async function saveUserProfileResilient(
   payload: Record<string, unknown>,
   editId?: string | null
-): Promise<{ data: { id: string; username: string; full_name?: string; role?: string } | null; error: string | null }> {
+): Promise<{
+  data: { id: string; username: string; full_name?: string; role?: string } | null;
+  error: string | null;
+  missingColumns?: string[];
+}> {
   if (SUPABASE_CONFIG_ERROR) {
     return { data: null, error: SUPABASE_CONFIG_ERROR };
   }
@@ -257,6 +262,7 @@ export async function saveUserProfileResilient(
   }
 
   let triedAuthProvision = false;
+  const missingColumns: string[] = [];
 
   const requestedExtMeta = {
     user_type: normalizeUserCategory({
@@ -317,9 +323,43 @@ export async function saveUserProfileResilient(
       if ('email' in payload || 'manager_id' in payload || 'manager_username' in payload) {
         saveLocalManagerProfileMeta(keyList, requestedManagerMeta);
       }
+
+      // Si la colonne `password` manque encore dans Supabase mais un e-mail valide et un mot de passe sont fournis,
+      // tente un provisioning Supabase Auth silencieux pour permettre la connexion via e-mail depuis un autre PC.
+      if (
+        missingColumns.includes('password') &&
+        typeof payload.password === 'string' &&
+        payload.password.trim()
+      ) {
+        const candidateEmail =
+          typeof payload.email === 'string' && payload.email.includes('@')
+            ? payload.email.trim()
+            : typeof payload.username === 'string' && payload.username.includes('@')
+            ? payload.username.trim()
+            : '';
+        if (candidateEmail) {
+          try {
+            const authClient = createEphemeralAuthClient();
+            await authClient.auth.signUp({
+              email: candidateEmail,
+              password: payload.password.trim(),
+              options: {
+                data: {
+                  full_name: String(payload.full_name || payload.username || ''),
+                  role: String(payload.role || 'apprenant'),
+                },
+              },
+            });
+          } catch {
+            // ignore auth fallback error
+          }
+        }
+      }
+
       return {
         data: saved,
         error: null,
+        missingColumns: missingColumns.length > 0 ? missingColumns : undefined,
       };
     }
 
@@ -380,6 +420,7 @@ export async function saveUserProfileResilient(
           return {
             data: saved,
             error: null,
+            missingColumns: missingColumns.length > 0 ? missingColumns : undefined,
           };
         }
         // Si une colonne manque (ex: password), on laisse la boucle suivante la retirer
@@ -388,6 +429,7 @@ export async function saveUserProfileResilient(
         const matchPg = retryMsg.match(/column "([^"]+)" of relation/i);
         const missing = matchP?.[1] || matchPg?.[1];
         if (missing && missing in workingPayload) {
+          if (!missingColumns.includes(missing)) missingColumns.push(missing);
           delete workingPayload[missing];
           continue;
         }
@@ -401,6 +443,7 @@ export async function saveUserProfileResilient(
     const matchPg = msg.match(/column "([^"]+)" of relation/i);
     const missingCol = matchPgrst?.[1] || matchPg?.[1];
     if (missingCol && missingCol in workingPayload) {
+      if (!missingColumns.includes(missingCol)) missingColumns.push(missingCol);
       delete workingPayload[missingCol];
       continue;
     }
@@ -429,12 +472,13 @@ export async function ensureUserProfile(user: {
   if (user.username === 'test1') candidates.push('test');
 
   for (const candidate of candidates) {
-    const { data: existing, error: fetchErr } = await supabaseClient
+    const { data: rows, error: fetchErr } = await supabaseClient
       .from('profiles')
       .select('*')
-      .eq('username', candidate)
-      .maybeSingle();
+      .ilike('username', candidate.trim())
+      .limit(1);
 
+    const existing = Array.isArray(rows) && rows[0] ? rows[0] : null;
     if (existing) {
       return {
         profile: mergeProfileWithManagerMeta(

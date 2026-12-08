@@ -2,7 +2,7 @@ import React from 'react';
 import { X, Check, Mail, UserCheck, Bell, Send } from 'lucide-react';
 import type { EnrollmentRequest, Profile, UserRole } from '../types';
 import {
-  buildMailtoHref,
+  buildOutlook365ComposeHref,
   getNotificationLogs,
   normalizeCourseNotificationSettings,
   parseEmailList,
@@ -62,7 +62,7 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({
       ? 'Étape 1 : Validation Manager attendue'
       : 'Étape 2 : Validation Formateur attendue';
 
-    return buildMailtoHref({
+    return buildOutlook365ComposeHref({
       recipients: Array.from(recipients),
       subject: `[Connecteo Learning] ${stageLabel} · ${course.title || 'Formation'}`,
       body: [
@@ -218,11 +218,13 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({
                     {settings.notifyByEmail && (
                       <a
                         href={mailtoHref}
-                        title="Ouvrir le client e-mail pour notifier"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Ouvrir Outlook 365 Web pour notifier"
                         className="h-9 px-2.5 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-xs font-bold inline-flex items-center gap-1"
                       >
                         <Mail className="w-3.5 h-3.5" />
-                        <span>E-mail</span>
+                        <span>Outlook 365</span>
                       </a>
                     )}
                   </div>
@@ -262,13 +264,15 @@ export const NotificationPanel: React.FC<NotificationPanelProps> = ({
                           ? ` (${item.recipients.join(', ')})`
                           : ''}
                       </span>
-                      {item.mailtoHref && (
+                      {(item.outlookWebHref || item.mailtoHref) && (
                         <a
-                          href={item.mailtoHref}
+                          href={item.outlookWebHref || item.mailtoHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
                           className="text-[#087c78] font-bold hover:underline inline-flex items-center gap-1 shrink-0"
                         >
                           <Send className="w-3 h-3" />
-                          <span>E-mail</span>
+                          <span>Outlook 365</span>
                         </a>
                       )}
                     </div>
