@@ -20,9 +20,17 @@ import {
   BarChart3,
   Mail,
   UserCheck,
+  AlertTriangle,
+  FileDown,
+  KeyRound,
+  Layers,
 } from 'lucide-react';
-import type { Course, Profile, ProgressRecord, UserSession } from '../types';
-import { downloadCourseCertificatePng } from '../lib/certificate';
+import type { Course, LearningPath, Profile, ProgressRecord, UserSession } from '../types';
+import {
+  downloadAttendanceSheetPdf,
+  downloadCourseCertificatePdf,
+  type AttendanceRowItem,
+} from '../lib/certificate';
 import { ActivityChart } from './ActivityChart';
 import { APP_STRINGS, parseDurationHours, type AppLanguage } from '../lib/i18n';
 import {
@@ -37,6 +45,7 @@ import {
 import { formatDurationSeconds } from '../lib/platformTimeTracker';
 import { getAvailableThemes } from '../lib/customThemes';
 import { normalizeCourseNotificationSettings, resolveManagerLabel } from '../lib/managerWorkflow';
+import { computeLearningPathProgress } from '../lib/lmsEnhancements';
 
 export type LearnerTab = 'dashboard' | 'catalogue' | 'mes-formations';
 
@@ -46,6 +55,7 @@ interface LearnerViewProps {
   user: UserSession;
   courses: Course[];
   profiles?: Profile[];
+  learningPaths?: LearningPath[];
   userEnrollments: number[];
   userPendingRequests: number[];
   learnerProgress: ProgressRecord[];
@@ -53,6 +63,7 @@ interface LearnerViewProps {
   todayTimeSeconds?: number;
   onNavigateTab: (tab: LearnerTab) => void;
   onLaunchCourse: (course: Course) => void;
+  onOpenChangePassword?: () => void;
   onRequestEnrollment: (
     courseId: number,
     reason: string
@@ -76,6 +87,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   user,
   courses,
   profiles = [],
+  learningPaths = [],
   userEnrollments,
   userPendingRequests,
   learnerProgress,
@@ -83,6 +95,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   todayTimeSeconds = 0,
   onNavigateTab,
   onLaunchCourse,
+  onOpenChangePassword,
   onRequestEnrollment,
 }) => {
   const t = APP_STRINGS[lang];
@@ -257,6 +270,116 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     );
     return label || '';
   }, [user.manager_id, user.manager_username, profiles]);
+
+  const selfProfile = useMemo(
+    () =>
+      profiles.find(
+        (p) => (p.username || '').toLowerCase() === user.username.toLowerCase()
+      ) || null,
+    [profiles, user.username]
+  );
+
+  const visibleCursusSummaries = useMemo(() => {
+    const companyLower = (externalAccess.companyName || '').trim().toLowerCase();
+    const filtered = learningPaths.filter((path) => {
+      if (path.target_category === 'interne' && externalAccess.userType !== 'interne') {
+        return false;
+      }
+      if (path.target_category === 'externe' && externalAccess.userType !== 'externe') {
+        return false;
+      }
+      if (
+        path.target_category === 'externe' &&
+        path.target_company &&
+        path.target_company.trim().toLowerCase() !== companyLower
+      ) {
+        return false;
+      }
+      return path.course_ids.length > 0;
+    });
+    const ids = [selfProfile?.id, user.username].filter((v): v is string => Boolean(v));
+    return filtered.map((path) =>
+      computeLearningPathProgress({
+        path,
+        courses: publishedCourses,
+        progressRecords: learnerProgress,
+        userIdentifiers: ids,
+      })
+    );
+  }, [learningPaths, externalAccess, selfProfile?.id, user.username, publishedCourses, learnerProgress]);
+
+  const personalAlerts = useMemo(() => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayMs = new Date(`${todayIso}T00:00:00Z`).getTime();
+    const list: Array<{ id: string; severity: 'expired' | 'soon'; text: string; course?: Course }> = [];
+
+    if (externalAccess.userType === 'externe' && externalAccess.effectiveEndDate) {
+      const endMs = new Date(`${externalAccess.effectiveEndDate.slice(0, 10)}T00:00:00Z`).getTime();
+      const days = Math.round((endMs - todayMs) / 86400000);
+      if (days >= 0 && days <= 7) {
+        list.push({
+          id: 'ext_soon',
+          severity: days <= 3 ? 'expired' : 'soon',
+          text:
+            days === 0
+              ? `Votre accès externe expire aujourd'hui (${formatShortDateFr(externalAccess.effectiveEndDate)}).`
+              : `Votre accès externe expire dans ${days} jour(s) (${formatShortDateFr(externalAccess.effectiveEndDate)}).`,
+        });
+      }
+    }
+
+    myCourses.forEach((c) => {
+      if (c.progress === 100 || !c.deadline) return;
+      const dlMs = new Date(`${c.deadline.slice(0, 10)}T00:00:00Z`).getTime();
+      if (Number.isNaN(dlMs)) return;
+      const days = Math.round((dlMs - todayMs) / 86400000);
+      if (days <= 7) {
+        list.push({
+          id: `course_${c.id}`,
+          severity: days <= 3 ? 'expired' : 'soon',
+          course: c,
+          text:
+            days < 0
+              ? `Échéance dépassée de ${Math.abs(days)}j pour « ${c.title} » (${formatShortDateFr(c.deadline)}).`
+              : days === 0
+              ? `Échéance aujourd'hui pour « ${c.title} ».`
+              : `Échéance dans ${days}j pour « ${c.title} » (${formatShortDateFr(c.deadline)}).`,
+        });
+      }
+    });
+
+    return list;
+  }, [externalAccess, myCourses]);
+
+  const handleDownloadAttendance = async () => {
+    const rows: AttendanceRowItem[] = myCourses.map((c) => {
+      const rec = learnerProgress.find((p) => p.course_id === c.id);
+      return {
+        courseTitle: c.title,
+        theme: c.theme,
+        duree: c.duree,
+        statusLabel: c.progress === 100 || rec?.completed ? 'Validé' : c.progress ? 'En cours' : 'À faire',
+        score: typeof rec?.score === 'number' ? rec.score : typeof c.score === 'number' ? c.score : null,
+        completedAt: rec?.completed_at || null,
+        timeSpentSeconds: rec?.time_spent_seconds || 0,
+      };
+    });
+    await downloadAttendanceSheetPdf({
+      learnerName: user.name,
+      username: user.username,
+      matricule: selfProfile?.matricule,
+      userType: externalAccess.userType,
+      companyName: externalAccess.companyName,
+      bu: selfProfile?.bu,
+      fonction: selfProfile?.fonction,
+      accessWindowLabel:
+        externalAccess.userType === 'externe' && externalAccess.effectiveEndDate
+          ? `Jusqu'au ${formatShortDateFr(externalAccess.effectiveEndDate)}`
+          : undefined,
+      totalPlatformSeconds: platformTimeSeconds,
+      rows,
+    });
+  };
 
   const themeStats = useMemo(() => {
     return availableThemesList.map((theme) => {
@@ -468,7 +591,25 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
               <p className="text-xs text-[#71818a] mt-1.5">{t.welcomeLearnerSub}</p>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleDownloadAttendance()}
+                className="h-9 px-3 rounded-lg border border-[#dce6e8] bg-white hover:bg-[#f6f9fa] text-[#096475] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span>Émargement PDF</span>
+              </button>
+              {onOpenChangePassword && (
+                <button
+                  type="button"
+                  onClick={onOpenChangePassword}
+                  className="h-9 px-3 rounded-lg border border-[#dce6e8] bg-white hover:bg-[#f6f9fa] text-[#53666f] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Mot de passe</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onNavigateTab('mes-formations')}
@@ -486,6 +627,35 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
               </button>
             </div>
           </div>
+
+          {personalAlerts.length > 0 && (
+            <div className="connecteo-panel p-4 border-[#f2d6ae] bg-[#fffaf2] space-y-2">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-[#b45309]">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>Échéances prioritaires ({personalAlerts.length})</span>
+              </div>
+              <div className="space-y-1.5">
+                {personalAlerts.map((al) => (
+                  <div
+                    key={al.id}
+                    className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#4b626d]"
+                  >
+                    <span>{al.text}</span>
+                    {al.course && (
+                      <button
+                        type="button"
+                        disabled={!externalAccess.isAccessible}
+                        onClick={() => launchCourseIfAccessible(al.course!)}
+                        className="font-bold text-[#087c78] hover:underline cursor-pointer"
+                      >
+                        Ouvrir le module →
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* 4 KPI Cards avec pastilles iconiques teintées */}
           <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -714,6 +884,111 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
               </div>
             </section>
           </div>
+
+          {/* Parcours multi-modules (Cursus) */}
+          {visibleCursusSummaries.length > 0 && (
+            <section className="connecteo-panel p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-8 h-8 rounded-lg bg-[#e8f8f6] text-[#087c78] flex items-center justify-center">
+                    <Layers className="w-4 h-4" />
+                  </span>
+                  <div>
+                    <h2 className="text-[15px] font-bold text-[#172b36] tracking-tight">
+                      Parcours multi-modules (Cursus)
+                    </h2>
+                    <p className="text-xs text-[#71818a]">
+                      Complétez tous les modules d&apos;un parcours pour obtenir votre certificat global officiel Connecteo (PDF + QR).
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {visibleCursusSummaries.map((sum) => (
+                  <div
+                    key={sum.path.id}
+                    className="rounded-xl border border-[#dce7e9] bg-[#fbfdfd] p-4 space-y-3"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-bold text-[#172b36]">{sum.path.title}</h3>
+                        {sum.path.description && (
+                          <p className="text-xs text-[#71818a] mt-0.5">{sum.path.description}</p>
+                        )}
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold shrink-0 tabular-nums ${
+                          sum.completedAll
+                            ? 'bg-[#e7f7ef] text-[#26845c]'
+                            : 'bg-[#e8f8f6] text-[#087c78]'
+                        }`}
+                      >
+                        {sum.completedCount}/{sum.totalCount} · {sum.percent}%
+                      </span>
+                    </div>
+
+                    <div className="h-2 rounded-full bg-[#edf2f3] overflow-hidden">
+                      <div
+                        className="h-full bg-[#00afa9] rounded-full transition-all"
+                        style={{ width: `${sum.percent}%` }}
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {sum.orderedCourses.map((c, idx) => {
+                        const isDone =
+                          c.progress === 100 ||
+                          learnerProgress.some((r) => r.course_id === c.id && r.completed);
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            disabled={!externalAccess.isAccessible}
+                            onClick={() => launchCourseIfAccessible(c)}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border cursor-pointer transition-colors ${
+                              isDone
+                                ? 'bg-[#e7f7ef] border-[#bde4cf] text-[#26845c]'
+                                : 'bg-white border-[#dce7e9] text-[#172b36] hover:border-[#00afa9]'
+                            }`}
+                          >
+                            {idx + 1}. {c.title} {isDone ? '✓' : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {sum.completedAll && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void downloadCourseCertificatePdf({
+                            learnerName: user.name,
+                            courseTitle: sum.path.title,
+                            theme: sum.path.theme || 'Cursus Connecteo',
+                            courseId: sum.path.id,
+                            score: sum.avgScore ?? 100,
+                            completedAt: sum.lastCompletedAt || undefined,
+                            companyName: externalAccess.companyName,
+                            bu: selfProfile?.bu,
+                            matricule: selfProfile?.matricule,
+                            isCursus: true,
+                            modulesSummary: `Modules validés : ${sum.orderedCourses
+                              .map((m) => m.title)
+                              .join(' · ')}`,
+                          })
+                        }
+                        className="h-8 px-3 rounded-lg bg-[#096475] hover:bg-[#064a57] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Award className="w-3.5 h-3.5" />
+                        <span>Certificat de Cursus PDF (QR)</span>
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* Cours à suivre (Cartes avec anneaux concentriques) */}
           <section className="connecteo-panel p-5">
@@ -1053,18 +1328,23 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  downloadCourseCertificatePng({
+                                  void downloadCourseCertificatePdf({
                                     learnerName: user.name,
                                     courseTitle: course.title,
                                     theme: course.theme,
+                                    courseId: course.id,
                                     score: rec.score ?? 100,
                                     completedAt: rec.completed_at || undefined,
+                                    duree: course.duree,
+                                    companyName: externalAccess.companyName,
+                                    bu: selfProfile?.bu,
+                                    matricule: selfProfile?.matricule,
                                   })
                                 }
                                 className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
                               >
                                 <Award className="w-3.5 h-3.5" />
-                                <span>Certificat</span>
+                                <span>Certificat PDF</span>
                               </button>
                             ) : (
                               <span className="text-[#879296]">—</span>
@@ -1305,17 +1585,22 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        downloadCourseCertificatePng({
+                        void downloadCourseCertificatePdf({
                           learnerName: user.name,
                           courseTitle: selectedCourse.title,
                           theme: selectedCourse.theme,
+                          courseId: selectedCourse.id,
                           score: selectedCourse.score ?? 100,
+                          duree: selectedCourse.duree,
+                          companyName: externalAccess.companyName,
+                          bu: selfProfile?.bu,
+                          matricule: selfProfile?.matricule,
                         })
                       }
                       className="h-10 px-4 rounded-lg border border-[#e5ecee] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                     >
                       <Award className="w-4 h-4" />
-                      <span>Télécharger mon certificat</span>
+                      <span>Certificat officiel PDF (QR)</span>
                     </button>
                   )}
                 </div>
@@ -1520,18 +1805,23 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           <button
                             type="button"
                             onClick={() =>
-                              downloadCourseCertificatePng({
+                              void downloadCourseCertificatePdf({
                                 learnerName: user.name,
                                 courseTitle: course.title,
                                 theme: course.theme,
+                                courseId: course.id,
                                 score: course.score ?? 100,
+                                duree: course.duree,
+                                companyName: externalAccess.companyName,
+                                bu: selfProfile?.bu,
+                                matricule: selfProfile?.matricule,
                               })
                             }
-                            title="Télécharger le certificat PNG"
+                            title="Télécharger le certificat officiel PDF avec logo Connecteo et QR Code"
                             className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#087d7a] hover:text-white text-[#087c78] text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
                           >
                             <Award className="w-4 h-4" />
-                            <span>Certificat</span>
+                            <span>Certificat PDF</span>
                           </button>
                         )}
                       </div>

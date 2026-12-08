@@ -27,6 +27,7 @@ import type {
   InteractiveFormat,
   QuizQuestion,
   VisibilityMode,
+  CourseQuizSettings,
 } from '../types';
 import {
   generateSampleHtmlCourse,
@@ -45,6 +46,7 @@ import {
   DEFAULT_COURSE_NOTIFICATION_SETTINGS,
   normalizeCourseNotificationSettings,
 } from '../lib/managerWorkflow';
+import { DEFAULT_QUIZ_SETTINGS, normalizeQuizSettings } from '../lib/lmsEnhancements';
 
 interface CourseModalProps {
   open: boolean;
@@ -96,6 +98,9 @@ export const CourseModal: React.FC<CourseModalProps> = ({
   const [prerequisiteCourseId, setPrerequisiteCourseId] = useState<string>('');
   const [notifSettings, setNotifSettings] = useState<CourseNotificationSettings>(
     DEFAULT_COURSE_NOTIFICATION_SETTINGS
+  );
+  const [quizSettings, setQuizSettings] = useState<CourseQuizSettings>(
+    DEFAULT_QUIZ_SETTINGS
   );
 
   // Manual modules
@@ -190,6 +195,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       setNotifSettings(
         normalizeCourseNotificationSettings(editingCourse.notification_settings)
       );
+      setQuizSettings(normalizeQuizSettings(editingCourse.quiz_settings));
       setModules(
         editingCourse.modules ? JSON.parse(JSON.stringify(editingCourse.modules)) : []
       );
@@ -219,6 +225,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
       setDeadline('');
       setPrerequisiteCourseId('');
       setNotifSettings(DEFAULT_COURSE_NOTIFICATION_SETTINGS);
+      setQuizSettings(DEFAULT_QUIZ_SETTINGS);
       setModules([]);
       setHtmlContent(null);
       setHtmlFileName('');
@@ -485,6 +492,7 @@ export const CourseModal: React.FC<CourseModalProps> = ({
         visibilityMode === 'auto_enrollment_with_validation'
           ? normalizeCourseNotificationSettings(notifSettings)
           : null,
+      quiz_settings: normalizeQuizSettings(quizSettings),
     };
 
     if (mode === 'doc' && generatedDocHtml) {
@@ -1511,6 +1519,108 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                     onChange={(e) => setColor(e.target.value)}
                     className="w-10 h-9 rounded border border-[#dce7e9] p-0.5 bg-white cursor-pointer"
                   />
+                </div>
+              </div>
+
+              {/* Paramètres d'évaluation : seuil de validation, tentatives, délai & mélange */}
+              <div className="rounded-xl border border-[#d6e7e9] bg-[#f7fbfb] p-4 space-y-3">
+                <div>
+                  <h4 className="text-xs font-bold text-[#096475]">
+                    Règles de validation du quiz &amp; sécurité pédagogique
+                  </h4>
+                  <p className="text-[11px] text-[#64767e]">
+                    Définissez la note minimale requise pour valider la formation, les tentatives autorisées et le mélange aléatoire.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#243238] mb-1">
+                      Seuil de réussite (%)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={quizSettings.passingScore}
+                      onChange={(e) =>
+                        setQuizSettings((prev) => ({
+                          ...prev,
+                          passingScore: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="w-full h-9 px-3 rounded-lg border border-[#dce7e9] bg-white text-xs font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#243238] mb-1">
+                      Tentatives max (0 = illimité)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={20}
+                      value={quizSettings.maxAttempts}
+                      onChange={(e) =>
+                        setQuizSettings((prev) => ({
+                          ...prev,
+                          maxAttempts: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="w-full h-9 px-3 rounded-lg border border-[#dce7e9] bg-white text-xs font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#243238] mb-1">
+                      Délai avant réessai (min)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1440}
+                      value={quizSettings.retryCooldownMinutes}
+                      onChange={(e) =>
+                        setQuizSettings((prev) => ({
+                          ...prev,
+                          retryCooldownMinutes: Math.max(0, Math.min(1440, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="w-full h-9 px-3 rounded-lg border border-[#dce7e9] bg-white text-xs font-semibold"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-4 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#243238] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={quizSettings.shuffleQuestions}
+                      onChange={(e) =>
+                        setQuizSettings((prev) => ({
+                          ...prev,
+                          shuffleQuestions: e.target.checked,
+                        }))
+                      }
+                      className="accent-[#00afa9]"
+                    />
+                    <span>Mélanger l&apos;ordre des questions</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#243238] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={quizSettings.shuffleOptions}
+                      onChange={(e) =>
+                        setQuizSettings((prev) => ({
+                          ...prev,
+                          shuffleOptions: e.target.checked,
+                        }))
+                      }
+                      className="accent-[#00afa9]"
+                    />
+                    <span>Mélanger les options de réponse (QCM)</span>
+                  </label>
                 </div>
               </div>
 

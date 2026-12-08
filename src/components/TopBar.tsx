@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Bell, LogOut, Menu, ArrowLeftRight, Palette } from 'lucide-react';
+import { Bell, LogOut, Menu, ArrowLeftRight, Palette, KeyRound } from 'lucide-react';
 import type { UserSession } from '../types';
 import { APP_STRINGS, getInitials, type AppLanguage } from '../lib/i18n';
 import { getThemeMeta, type PlatformThemeId } from '../lib/platformThemes';
@@ -27,6 +27,7 @@ interface TopBarProps {
   canChangeTheme?: boolean;
   onOpenThemeModal: () => void;
   reducedMotion?: boolean;
+  onOpenChangePassword?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -46,6 +47,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   canChangeTheme = false,
   onOpenThemeModal,
   reducedMotion = false,
+  onOpenChangePassword,
 }) => {
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -237,6 +239,20 @@ export const TopBar: React.FC<TopBarProps> = ({
                         ? t.switchToManager
                         : t.switchToAdmin}
                     </span>
+                  </button>
+                )}
+
+                {onOpenChangePassword && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDropdownOpen(false);
+                      onOpenChangePassword();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-[#172b36] dark:text-[#d5e4e8] hover:bg-[#f5f9f9] dark:hover:bg-[#1a2e38] flex items-center gap-2.5 cursor-pointer border-b border-[#f0f4f5] dark:border-[#20333d]"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 shrink-0 text-[#087c78] dark:text-[#4dd0c8]" />
+                    <span>Changer mon mot de passe</span>
                   </button>
                 )}
 

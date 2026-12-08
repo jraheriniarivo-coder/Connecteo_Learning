@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Search,
@@ -18,10 +18,13 @@ import {
   Timer,
   Lock,
   CalendarClock,
+  Star,
 } from 'lucide-react';
 import type {
   Course,
+  CourseEvaluation,
   EnrollmentGroup,
+  LearningPath,
   Profile,
   ProgressRecord,
   UserRole,
@@ -73,6 +76,17 @@ import {
   isLearnerAssignedToManager,
   resolveManagerLabel,
 } from '../lib/managerWorkflow';
+import {
+  downloadAttendanceSheetPdf,
+  downloadCourseCertificatePdf,
+  type AttendanceRowItem,
+} from '../lib/certificate';
+import {
+  DeadlineAlertsBanner,
+  EvaluationsSummaryPanel,
+  LearningPathsPanel,
+  ManagerTeamDashboardPanel,
+} from './AdminEnhancementsPanels';
 
 export type AdminTab = 'global' | 'cours' | 'utilisateurs' | 'resultats' | 'extractions';
 
@@ -88,6 +102,9 @@ interface AdminDashboardProps {
   groups: EnrollmentGroup[];
   profiles: Profile[];
   progressList: ProgressRecord[];
+  learningPaths?: LearningPath[];
+  evaluations?: CourseEvaluation[];
+  onLearningPathsChanged?: (next: LearningPath[]) => void;
   onNavigateTab: (tab: AdminTab) => void;
   onAddCourse: () => void;
   onEditCourse: (course: Course) => void;
@@ -126,6 +143,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   groups,
   profiles,
   progressList,
+  learningPaths = [],
+  evaluations = [],
+  onLearningPathsChanged,
   onNavigateTab,
   onAddCourse,
   onEditCourse,
@@ -217,13 +237,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const csvInputRef = useRef<HTMLInputElement>(null);
 
   // Results filter & sub-tab
-  const [resultsSubTab, setResultsSubTab] = useState<'courses' | 'platform_time'>('courses');
+  const [resultsSubTab, setResultsSubTab] = useState<'courses' | 'platform_time' | 'evaluations'>('courses');
   const [filterResultCourseId, setFilterResultCourseId] = useState('');
   const [filterResultGroupName, setFilterResultGroupName] = useState('');
   const [filterResultStatus, setFilterResultStatus] = useState('');
   const [filterResultBu, setFilterResultBu] = useState('');
   const [filterResultCategory, setFilterResultCategory] = useState('');
   const [filterResultSearch, setFilterResultSearch] = useState('');
+
+  // Pagination haute capacité (500+ apprenants, 50+ managers, 10+ formateurs)
+  const TABLE_PAGE_SIZE = 25;
+  const [usersPage, setUsersPage] = useState(1);
+  const [resultsPage, setResultsPage] = useState(1);
+  const [occupationPage, setOccupationPage] = useState(1);
 
   // Extractions Excel filters
   const [extractMonth, setExtractMonth] = useState(() => getMonthKey());
@@ -233,6 +259,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [extractStatus, setExtractStatus] = useState('');
   const [extractCategory, setExtractCategory] = useState('');
   const [extractPreviewMode, setExtractPreviewMode] = useState<'details' | 'timers'>('details');
+
+  useEffect(() => {
+    setUsersPage(1);
+  }, [profileSearch, profileBu, profileRole, profileCategory, profileCompany, underGoalOnly]);
+
+  useEffect(() => {
+    setResultsPage(1);
+    setOccupationPage(1);
+  }, [
+    resultsSubTab,
+    filterResultCourseId,
+    filterResultGroupName,
+    filterResultStatus,
+    filterResultBu,
+    filterResultCategory,
+    filterResultSearch,
+  ]);
 
   // Derived Global KPIs
   const activeLearnersCount = useMemo(
@@ -1145,6 +1188,64 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
   };
 
+  const handleDownloadLearnerAttendanceByProfileId = async (profileId: string) => {
+    const prof = scopedProfiles.find((p) => p.id === profileId || p.username === profileId);
+    if (!prof) return;
+    const ext = computeExternalAccessSummary(prof);
+    const ts = getLearnerTimeStats(prof, scopedProgressList);
+    const assignedIds = new Set<number>();
+    scopedGroups.forEach((g) => {
+      if (
+        g.participants.some(
+          (pt) => pt.user_id === prof.id || (prof.username && pt.user_id === prof.username)
+        )
+      ) {
+        assignedIds.add(g.coursId);
+      }
+    });
+    courses.forEach((c) => {
+      if ((!c.status || c.status === 'published') && c.visibility_mode === 'mandatory') {
+        assignedIds.add(c.id);
+      }
+    });
+    const pProg = scopedProgressList.filter(
+      (r) => r.user_id === prof.id || (prof.username && r.user_id === prof.username)
+    );
+    pProg.forEach((r) => assignedIds.add(r.course_id));
+
+    const attRows: AttendanceRowItem[] = Array.from(assignedIds)
+      .map((cid) => courses.find((c) => c.id === cid))
+      .filter((c): c is Course => Boolean(c))
+      .map((c) => {
+        const pr = pProg.find((r) => r.course_id === c.id);
+        return {
+          courseTitle: c.title,
+          theme: c.theme,
+          duree: c.duree,
+          statusLabel: pr?.completed ? 'Validé' : 'À terminer',
+          score: typeof pr?.score === 'number' ? pr.score : null,
+          completedAt: pr?.completed_at || null,
+          timeSpentSeconds: pr?.time_spent_seconds || 0,
+        };
+      });
+
+    await downloadAttendanceSheetPdf({
+      learnerName: prof.full_name || prof.username,
+      username: prof.username,
+      matricule: prof.matricule,
+      userType: ext.userType,
+      companyName: ext.companyName,
+      bu: prof.bu,
+      fonction: prof.fonction,
+      accessWindowLabel:
+        ext.userType === 'externe' && ext.effectiveEndDate
+          ? `Jusqu'au ${formatShortDateFr(ext.effectiveEndDate)}`
+          : undefined,
+      totalPlatformSeconds: ts.totalSeconds,
+      rows: attRows,
+    });
+  };
+
   const handleExportResultsCsv = () => {
     if (resultsSubTab === 'platform_time') {
       handleExportPlatformTimeCsv();
@@ -1379,6 +1480,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             />
           ) : (
             <>
+              {isManager && (
+                <ManagerTeamDashboardPanel
+                  managerName={userName}
+                  teamProfiles={scopedProfiles}
+                  courses={courses}
+                  groups={scopedGroups}
+                  progressList={scopedProgressList}
+                  onInspectProfile={(id) => setInspectedProfileId(id)}
+                />
+              )}
+
+              <DeadlineAlertsBanner
+                profiles={scopedProfiles}
+                courses={courses}
+                groups={scopedGroups}
+                progressList={scopedProgressList}
+                senderName={userName}
+                onInspectProfile={(id) => setInspectedProfileId(id)}
+              />
 
           {/* 4 KPI Cards avec pastilles iconiques teintées */}
           <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1994,7 +2114,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       const completedCount = progressList.filter(
                         (p) => p.course_id === course.id && p.completed
                       ).length;
-                      const isHtml = Boolean(course.html_content);
+                      const hasHtml = Boolean(course.html_content);
+                      const hasModules = Boolean(course.modules && course.modules.length > 0);
 
                       return (
                         <tr
@@ -2015,7 +2136,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           </td>
                           <td className="py-3 px-4 text-[#5d6c71]">
-                            {isHtml ? 'HTML autonome' : 'Modules'}
+                            {hasHtml
+                              ? 'HTML autonome'
+                              : hasModules
+                              ? 'Modules'
+                              : 'Interactif / Modules'}
                           </td>
                           <td className="py-3 px-4 text-center font-mono-tabular">
                             {course.niveau}
@@ -2099,6 +2224,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </table>
             </div>
           </div>
+
+          {!isManager && (
+            <LearningPathsPanel
+              paths={learningPaths}
+              courses={courses}
+              profiles={profiles}
+              progressList={progressList}
+              createdBy={userName}
+              onPathsChanged={(next) => onLearningPathsChanged?.(next)}
+            />
+          )}
         </div>
       )}
 
@@ -2324,7 +2460,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredProfiles.map((p) => {
+                    filteredProfiles
+                      .slice((usersPage - 1) * TABLE_PAGE_SIZE, usersPage * TABLE_PAGE_SIZE)
+                      .map((p) => {
                       const assignedItems = learnerAssignmentsMap[p.id] || [];
                       const doneItemsCount = assignedItems.filter((it) => it.completed).length;
                       const isHovered = hoveredProfileId === p.id;
@@ -2568,6 +2706,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </tbody>
               </table>
             </div>
+            {filteredProfiles.length > TABLE_PAGE_SIZE && (
+              <div className="px-4 py-3 border-t border-[#e5ecee] bg-[#fbfdfd] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-[#71818a] tabular-nums">
+                  Affichage {(usersPage - 1) * TABLE_PAGE_SIZE + 1}–
+                  {Math.min(usersPage * TABLE_PAGE_SIZE, filteredProfiles.length)} sur{' '}
+                  {filteredProfiles.length}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={usersPage <= 1}
+                    onClick={() => setUsersPage((p) => Math.max(1, p - 1))}
+                    className="h-8 px-3 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] disabled:opacity-45 text-[#172b36] font-semibold cursor-pointer disabled:cursor-default"
+                  >
+                    Précédent
+                  </button>
+                  <span className="px-2 font-bold text-[#172b36] tabular-nums">
+                    Page {usersPage} / {Math.max(1, Math.ceil(filteredProfiles.length / TABLE_PAGE_SIZE))}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={usersPage >= Math.ceil(filteredProfiles.length / TABLE_PAGE_SIZE)}
+                    onClick={() =>
+                      setUsersPage((p) =>
+                        Math.min(Math.ceil(filteredProfiles.length / TABLE_PAGE_SIZE), p + 1)
+                      )
+                    }
+                    className="h-8 px-3 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] disabled:opacity-45 text-[#172b36] font-semibold cursor-pointer disabled:cursor-default"
+                  >
+                    Suivant
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2587,47 +2759,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 Suivez les complétions, les scores et le temps passé sur la plateforme par chaque apprenant, avec export Excel et CSV.
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              {resultsSubTab === 'courses' && (
+            {resultsSubTab !== 'evaluations' && (
+              <div className="flex flex-wrap items-center gap-2.5">
+                {resultsSubTab === 'courses' && (
+                  <button
+                    type="button"
+                    onClick={handleExportPlatformTimeCsv}
+                    className="h-9 px-3.5 rounded-lg border border-[#dce6e8] bg-white hover:bg-[#f6f9fa] text-[#172b36] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <Timer className="w-3.5 h-3.5 text-[#087c78]" />
+                    <span>Exporter temps passé (CSV)</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleExportPlatformTimeCsv}
-                  className="h-9 px-3.5 rounded-lg border border-[#dce6e8] bg-white hover:bg-[#f6f9fa] text-[#172b36] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                  onClick={handleExportResultsExcel}
+                  className="h-9 px-3.5 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                 >
-                  <Timer className="w-3.5 h-3.5 text-[#087c78]" />
-                  <span>Exporter temps passé (CSV)</span>
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>
+                    {resultsSubTab === 'platform_time'
+                      ? 'Exporter temps passé (Excel)'
+                      : 'Exporter en Excel (.xlsx)'}
+                  </span>
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={handleExportResultsExcel}
-                className="h-9 px-3.5 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
-              >
-                <FileSpreadsheet className="w-4 h-4" />
-                <span>
-                  {resultsSubTab === 'platform_time'
-                    ? 'Exporter temps passé (Excel)'
-                    : 'Exporter en Excel (.xlsx)'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={handleExportResultsCsv}
-                className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
-              >
-                <Download className="w-4 h-4" />
-                <span>
-                  {resultsSubTab === 'platform_time'
-                    ? 'Exporter temps passé (CSV)'
-                    : matchedCourseGroupForExport
-                    ? `Exporter le groupe (${matchedCourseGroupForExport.group.nom})`
-                    : 'Exporter en CSV'}
-                </span>
-              </button>
-            </div>
+                <button
+                  type="button"
+                  onClick={handleExportResultsCsv}
+                  className="h-9 px-4 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] text-white text-xs font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>
+                    {resultsSubTab === 'platform_time'
+                      ? 'Exporter temps passé (CSV)'
+                      : matchedCourseGroupForExport
+                      ? `Exporter le groupe (${matchedCourseGroupForExport.group.nom})`
+                      : 'Exporter en CSV'}
+                  </span>
+                </button>
+              </div>
+            )}
           </div>
 
-          {/* Sous-onglets Résultats : Par formation | Temps passé sur la plateforme */}
+          {/* Sous-onglets Résultats : Par formation | Temps passé | Évaluations à chaud */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#eef3f4]">
               <button
@@ -2653,6 +2827,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <Clock className="w-3.5 h-3.5" />
                 <span>Temps passé sur la plateforme ({learnerOccupationRows.length})</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setResultsSubTab('evaluations')}
+                className={`px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 ${
+                  resultsSubTab === 'evaluations'
+                    ? 'bg-white text-[#087c78] shadow-xs'
+                    : 'text-[#5d6c71] hover:text-[#172b36]'
+                }`}
+              >
+                <Star className="w-3.5 h-3.5" />
+                <span>Évaluations à chaud ({evaluations.length})</span>
+              </button>
             </div>
 
             <div className="text-[11px] text-[#64767e] tabular-nums">
@@ -2663,6 +2849,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               · Moy. {formatDurationSeconds(avgOccupationSeconds)} / apprenant
             </div>
           </div>
+
+          {resultsSubTab === 'evaluations' ? (
+            <EvaluationsSummaryPanel evaluations={evaluations} courses={courses} />
+          ) : (
+            <>
 
           <div className="connecteo-panel p-4 flex flex-wrap items-center gap-3">
             <div className="relative flex-1 min-w-[200px]">
@@ -2831,17 +3022,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-3 px-4 font-bold text-right">Temps passé</th>
                       <th className="py-3 px-4 font-bold text-right">Score</th>
                       <th className="py-3 px-4 font-bold">Date de complétion</th>
+                      <th className="py-3 px-4 font-bold text-right">Attestation</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredResults.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="py-10 text-center text-[#71818a]">
+                        <td colSpan={8} className="py-10 text-center text-[#71818a]">
                           Aucun résultat enregistré pour ces filtres.
                         </td>
                       </tr>
                     ) : (
-                      filteredResults.map((r) => (
+                      filteredResults
+                        .slice((resultsPage - 1) * TABLE_PAGE_SIZE, resultsPage * TABLE_PAGE_SIZE)
+                        .map((r) => (
                         <tr
                           key={r.key}
                           className="border-b border-[#f0f3f4] last:border-0 hover:bg-[#f8fbfb]"
@@ -2904,12 +3098,73 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               ? new Date(r.completedAt).toLocaleString('fr-FR')
                               : '—'}
                           </td>
+                          <td className="py-3 px-4 text-right">
+                            {r.status === 'completed' ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void downloadCourseCertificatePdf({
+                                    learnerName: r.learnerName,
+                                    courseTitle: r.courseTitle,
+                                    theme: r.theme || 'Connecteo',
+                                    courseId: r.courseId,
+                                    score: r.score ?? 100,
+                                    completedAt: r.completedAt,
+                                    companyName: r.companyName,
+                                    bu: r.bu,
+                                    matricule: r.matricule,
+                                  })
+                                }
+                                title="Télécharger le certificat PDF officiel avec QR Code"
+                                className="h-7 px-2.5 rounded border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <Award className="w-3 h-3" />
+                                <span>PDF</span>
+                              </button>
+                            ) : (
+                              <span className="text-[#879296]">—</span>
+                            )}
+                          </td>
                         </tr>
                       ))
                     )}
                   </tbody>
                 </table>
               </div>
+              {filteredResults.length > TABLE_PAGE_SIZE && (
+                <div className="px-4 py-3 border-t border-[#e5ecee] bg-[#fbfdfd] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[#71818a] tabular-nums">
+                    Affichage {(resultsPage - 1) * TABLE_PAGE_SIZE + 1}–
+                    {Math.min(resultsPage * TABLE_PAGE_SIZE, filteredResults.length)} sur{' '}
+                    {filteredResults.length}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={resultsPage <= 1}
+                      onClick={() => setResultsPage((p) => Math.max(1, p - 1))}
+                      className="h-8 px-3 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] disabled:opacity-45 text-[#172b36] font-semibold cursor-pointer disabled:cursor-default"
+                    >
+                      Précédent
+                    </button>
+                    <span className="px-2 font-bold text-[#172b36] tabular-nums">
+                      Page {resultsPage} / {Math.max(1, Math.ceil(filteredResults.length / TABLE_PAGE_SIZE))}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={resultsPage >= Math.ceil(filteredResults.length / TABLE_PAGE_SIZE)}
+                      onClick={() =>
+                        setResultsPage((p) =>
+                          Math.min(Math.ceil(filteredResults.length / TABLE_PAGE_SIZE), p + 1)
+                        )
+                      }
+                      className="h-8 px-3 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] disabled:opacity-45 text-[#172b36] font-semibold cursor-pointer disabled:cursor-default"
+                    >
+                      Suivant
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="connecteo-panel overflow-hidden">
@@ -2952,7 +3207,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </td>
                       </tr>
                     ) : (
-                      learnerOccupationRows.map((row) => {
+                      learnerOccupationRows
+                        .slice(
+                          (occupationPage - 1) * TABLE_PAGE_SIZE,
+                          occupationPage * TABLE_PAGE_SIZE
+                        )
+                        .map((row) => {
                         const pctBar = Math.min(
                           100,
                           Math.round((row.totalSeconds / maxOccupationSeconds) * 100)
@@ -3033,14 +3293,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </span>
                             </td>
                             <td className="py-3 px-4 text-right">
-                              <button
-                                type="button"
-                                onClick={() => setInspectedProfileId(row.profileId)}
-                                className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
-                              >
-                                <Eye className="w-3.5 h-3.5" />
-                                <span>Fiche</span>
-                              </button>
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDownloadLearnerAttendanceByProfileId(row.profileId)}
+                                  title="Télécharger la feuille d'émargement PDF"
+                                  className="h-8 px-2.5 rounded-md border border-[#dce7e9] bg-white hover:bg-[#eef7f6] text-[#096475] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                >
+                                  <FileDown className="w-3.5 h-3.5" />
+                                  <span>Émargement</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectedProfileId(row.profileId)}
+                                  className="h-8 px-2.5 rounded-md border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#00afa9] hover:text-white text-[#087c78] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  <span>Fiche</span>
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -3049,7 +3320,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </tbody>
                 </table>
               </div>
+              {learnerOccupationRows.length > TABLE_PAGE_SIZE && (
+                <div className="px-4 py-3 border-t border-[#e5ecee] bg-[#fbfdfd] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[#71818a] tabular-nums">
+                    Affichage {(occupationPage - 1) * TABLE_PAGE_SIZE + 1}–
+                    {Math.min(occupationPage * TABLE_PAGE_SIZE, learnerOccupationRows.length)} sur{' '}
+                    {learnerOccupationRows.length}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={occupationPage <= 1}
+                      onClick={() => setOccupationPage((p) => Math.max(1, p - 1))}
+                      className="h-8 px-3 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] disabled:opacity-45 text-[#172b36] font-semibold cursor-pointer disabled:cursor-default"
+                    >
+                      Précédent
+                    </button>
+                    <span className="px-2 font-bold text-[#172b36] tabular-nums">
+                      Page {occupationPage} / {Math.max(1, Math.ceil(learnerOccupationRows.length / TABLE_PAGE_SIZE))}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={
+                        occupationPage >= Math.ceil(learnerOccupationRows.length / TABLE_PAGE_SIZE)
+                      }
+                      onClick={() =>
+                        setOccupationPage((p) =>
+                          Math.min(
+                            Math.ceil(learnerOccupationRows.length / TABLE_PAGE_SIZE),
+                            p + 1
+                          )
+                        )
+                      }
+                      className="h-8 px-3 rounded-md border border-[#e5ecee] bg-white hover:bg-[#f6f9fa] disabled:opacity-45 text-[#172b36] font-semibold cursor-pointer disabled:cursor-default"
+                    >
+                      Suivant
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
+          )}
+            </>
           )}
         </div>
       )}

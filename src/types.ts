@@ -44,6 +44,14 @@ export interface CourseNotificationSettings {
   extraEmails?: string;
 }
 
+export interface CourseQuizSettings {
+  passingScore: number; // 0..100 (défaut 70%)
+  maxAttempts: number; // 0 = illimité, sinon 1..10
+  retryCooldownMinutes: number; // 0 = immédiat, sinon minutes d'attente
+  shuffleQuestions: boolean;
+  shuffleOptions: boolean;
+}
+
 export interface QuizQuestion {
   type: 'qcm_single' | 'qcm_multiple' | 'text';
   question: string;
@@ -78,6 +86,7 @@ export interface Course {
   deadline?: string | null;
   prerequisite_course_id?: number | null;
   notification_settings?: CourseNotificationSettings | null;
+  quiz_settings?: CourseQuizSettings | null;
   html_content?: string | null;
   external_url?: string | null;
   assigned?: boolean;
@@ -106,6 +115,7 @@ export interface Profile {
   extension_reason?: string | null;
   time_spent_seconds?: number | null;
   last_active_at?: string | null;
+  password_updated_at?: string | null;
 }
 
 export interface GroupParticipant {
@@ -166,4 +176,36 @@ export interface ProgressRecord {
   score?: number | null;
   completed_at?: string | null;
   time_spent_seconds?: number | null;
+  attempts_count?: number | null;
+  last_attempt_at?: string | null;
+  passed?: boolean | null;
+}
+
+export interface CourseEvaluation {
+  id?: number;
+  course_id: number;
+  user_id: string;
+  username?: string;
+  learner_name?: string;
+  user_type?: UserCategory;
+  company_name?: string | null;
+  rating_overall: number;
+  rating_clarity: number;
+  rating_utility: number;
+  comment: string;
+  created_at: string;
+}
+
+export interface LearningPath {
+  id: number;
+  title: string;
+  description: string;
+  theme?: string;
+  target_category?: 'all' | 'interne' | 'externe';
+  target_company?: string | null;
+  course_ids: number[];
+  color?: string;
+  deadline?: string | null;
+  created_by?: string;
+  created_at?: string;
 }
