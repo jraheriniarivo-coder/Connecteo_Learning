@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Building2, CalendarClock, PlusCircle, X } from 'lucide-react';
 import type { Profile, UserCategory, UserRole } from '../types';
-import { saveUserProfileResilient } from '../lib/supabase';
+import {
+  saveLocalCredentialBackup,
+  saveUserProfileResilient,
+  SUPABASE_PERMISSIONS_SQL,
+} from '../lib/supabase';
 import {
   addDaysIso,
   computeExternalAccessSummary,
@@ -51,10 +55,14 @@ export const UserModal: React.FC<UserModalProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [schemaWarningCols, setSchemaWarningCols] = useState<string[]>([]);
+  const [copiedSql, setCopiedSql] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setErrorMsg('');
+    setSchemaWarningCols([]);
+    setCopiedSql(false);
     if (editingUser) {
       setFullName(editingUser.full_name || '');
       setUsername(editingUser.username || '');
@@ -227,7 +235,10 @@ export const UserModal: React.FC<UserModalProps> = ({
       payload.password = password.trim();
     }
 
-    const { error } = await saveUserProfileResilient(payload, editingUser?.id);
+    const { error, missingColumns } = await saveUserProfileResilient(
+      payload,
+      editingUser?.id
+    );
     setSaving(false);
 
     if (error) {
@@ -236,17 +247,19 @@ export const UserModal: React.FC<UserModalProps> = ({
     }
 
     if (password.trim()) {
-      try {
-        const raw = localStorage.getItem('connecteo_local_creds');
-        const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
-        map[username.trim()] = password.trim();
-        localStorage.setItem('connecteo_local_creds', JSON.stringify(map));
-      } catch {
-        // ignore storage errors
-      }
+      saveLocalCredentialBackup([username.trim(), email.trim()], password.trim());
     }
 
     await onSaved();
+
+    const importantMissing = (missingColumns || []).filter(
+      (col) => col === 'password' || col === 'user_type'
+    );
+    if (importantMissing.length > 0) {
+      setSchemaWarningCols(importantMissing);
+      return;
+    }
+
     onClose();
   };
 
@@ -281,6 +294,42 @@ export const UserModal: React.FC<UserModalProps> = ({
           {errorMsg && (
             <div className="p-3 rounded-lg bg-[#fdf2f2] border border-[#f5c6cb] text-xs font-semibold text-[#c0392b]">
               {errorMsg}
+            </div>
+          )}
+
+          {schemaWarningCols.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-[#fff8ea] border border-[#f0d8a8] text-xs text-[#735116] space-y-2.5">
+              <p className="font-bold text-[#8a5b11]">
+                Profil enregistré, mais action requise pour la connexion depuis un autre PC
+              </p>
+              <p className="leading-relaxed">
+                Votre table Supabase <code className="font-mono-tabular font-bold">profiles</code> ne contient pas encore la/les colonne(s) :{' '}
+                <strong>{schemaWarningCols.join(', ')}</strong>. Sans la colonne{' '}
+                <code className="font-mono-tabular">password</code>, un tiers ne pourra se connecter qu&apos;avec son matricule (si renseigné) depuis son propre ordinateur.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(SUPABASE_PERMISSIONS_SQL);
+                      setCopiedSql(true);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="h-8 px-3 rounded-lg bg-[#087c78] hover:bg-[#065f5c] text-white text-[11px] font-bold cursor-pointer"
+                >
+                  {copiedSql ? 'Script SQL copié !' : 'Copier le script SQL Supabase'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="h-8 px-3 rounded-lg border border-[#e3c78d] bg-white hover:bg-[#fffaf0] text-[#735116] text-[11px] font-bold cursor-pointer"
+                >
+                  J&apos;ai compris, fermer
+                </button>
+              </div>
             </div>
           )}
 
@@ -355,7 +404,10 @@ export const UserModal: React.FC<UserModalProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
               <label className="block text-xs font-bold text-[#243238] mb-1">
-                Mot de passe {editingUser ? '(laisser vide pour conserver)' : '(optionnel)'}
+                Mot de passe{' '}
+                {editingUser
+                  ? '(laisser vide pour conserver)'
+                  : '(recommandé pour un accès tiers)'}
               </label>
               <input
                 type="password"
@@ -364,6 +416,16 @@ export const UserModal: React.FC<UserModalProps> = ({
                 placeholder="••••••••"
                 className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm focus:outline-none focus:border-[#00afa9]"
               />
+              {editingUser && editingUser.has_password === false && !password.trim() && (
+                <p className="text-[10.5px] font-semibold text-[#b26a19] mt-1">
+                  Aucun mot de passe enregistré sur le serveur pour ce compte. Saisissez-en un ici pour autoriser la connexion depuis n&apos;importe quel PC.
+                </p>
+              )}
+              {!editingUser && !password.trim() && (
+                <p className="text-[10.5px] text-[#64767e] mt-1">
+                  Si laissé vide, l&apos;utilisateur pourra se connecter avec son matricule (si renseigné).
+                </p>
+              )}
             </div>
 
             <div>

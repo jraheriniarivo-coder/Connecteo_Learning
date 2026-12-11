@@ -28,8 +28,10 @@ import {
   isSupabasePermissionError,
   saveEnrollmentRequestResilient,
   saveGlobalThemeSetting,
+  saveLocalCredentialBackup,
   saveUserProfileResilient,
   syncLearnerPlatformTimeToSupabase,
+  syncLocalPasswordsToSupabase,
   updateEnrollmentRequestResilient,
   SUPABASE_CONFIG_ERROR,
   SUPABASE_PERMISSIONS_SQL,
@@ -448,6 +450,18 @@ export default function App() {
         }
         setProfiles(loadedProfiles);
         setProgressList(loadedProgress);
+
+        if (activeUser.role === 'admin' || activeUser.role === 'formateur') {
+          void syncLocalPasswordsToSupabase(loadedProfiles).then((healedIds) => {
+            if (healedIds.length > 0) {
+              setProfiles((prev) =>
+                prev.map((prof) =>
+                  healedIds.includes(prof.id) ? { ...prof, has_password: true } : prof
+                )
+              );
+            }
+          });
+        }
 
         if (currentProfile) {
           setUser((prev) => {
@@ -1072,6 +1086,10 @@ export default function App() {
       };
       if (row.password && row.password.trim()) {
         payload.password = row.password.trim();
+        saveLocalCredentialBackup(
+          [(row.username || '').trim(), (row.email || '').trim()],
+          row.password.trim()
+        );
       }
       const { data: savedRow, error } = await saveUserProfileResilient(payload);
       if (error) {

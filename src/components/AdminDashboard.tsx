@@ -2472,7 +2472,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             )}
                           </td>
                           <td className="py-3 px-4 font-mono-tabular text-[#5d6c71]">
-                            {p.username || '—'}
+                            <div>{p.username || '—'}</div>
+                            {p.has_password === false && (
+                              <div className="text-[10px] font-sans font-semibold text-[#b26a19] mt-0.5">
+                                {p.matricule
+                                  ? 'MDP serveur à définir (matricule actif)'
+                                  : 'MDP serveur à définir'}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-[#5d6c71]">
                             <div>{[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}</div>
@@ -2518,11 +2525,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     style={{ width: `${timer.progressPct}%` }}
                                   />
                                 </div>
-                                <div className="text-[10px] text-[#71818a] tabular-nums">
+                                <div
+                                  className="text-[10px] text-[#71818a] tabular-nums"
+                                  title="Cumul total des cours assignés et obligatoires non encore terminés (tous modules confondus, non limité aux 3h/mois)"
+                                >
                                   {timer.status === 'needs_assignment'
                                     ? `À affecter : +${formatHoursToHm(timer.missingAssignmentHours)}`
                                     : timer.assignedPendingHours > 0
-                                    ? `${formatHoursToHm(timer.assignedPendingHours)} planifiée(s)`
+                                    ? `${formatHoursToHm(timer.assignedPendingHours)} en attente (total)`
                                     : 'Objectif mensuel validé'}
                                 </div>
                               </div>

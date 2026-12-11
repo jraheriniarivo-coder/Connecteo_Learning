@@ -116,6 +116,7 @@ export interface Profile {
   time_spent_seconds?: number | null;
   last_active_at?: string | null;
   password_updated_at?: string | null;
+  has_password?: boolean;
 }
 
 export interface GroupParticipant {

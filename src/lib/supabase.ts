@@ -360,6 +360,213 @@ export async function saveCourseResilient(
   return { data: null, error: 'Impossible d’enregistrer le cours après plusieurs tentatives.' };
 }
 
+// ---------------------------------------------------------------------------
+// Synchronisation multi-PC des identifiants (profiles.password + platform_settings)
+// ---------------------------------------------------------------------------
+
+function hashCredentialToken(identifier: string, password: string): string {
+  const input = `connecteo::${identifier.trim().toLowerCase()}::${password.trim()}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const partA = (h1 >>> 0).toString(16).padStart(8, '0');
+  const partB = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `v1_${partA}${partB}`;
+}
+
+function normalizeIdentifierAliases(identifiers: Array<string | null | undefined>): string[] {
+  const set = new Set<string>();
+  identifiers.forEach((raw) => {
+    const clean = (raw || '').trim().toLowerCase();
+    if (!clean) return;
+    set.add(clean);
+    if (clean === 'admin') set.add('admin.test');
+    if (clean === 'admin.test') set.add('admin');
+    if (clean === 'test1') set.add('test');
+    if (clean === 'test') set.add('test1');
+  });
+  return Array.from(set);
+}
+
+export function saveLocalCredentialBackup(
+  identifiers: Array<string | null | undefined>,
+  password: string
+): void {
+  const cleanPwd = password.trim();
+  if (!cleanPwd || typeof window === 'undefined') return;
+  const aliases = normalizeIdentifierAliases(identifiers);
+  const rawKeys = identifiers
+    .map((v) => (v || '').trim())
+    .filter(Boolean);
+  const allKeys = Array.from(new Set([...rawKeys, ...aliases]));
+
+  ['connecteo_local_creds', 'userPasswords'].forEach((storageKey) => {
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      const map: Record<string, string> = raw ? JSON.parse(raw) : {};
+      allKeys.forEach((k) => {
+        map[k] = cleanPwd;
+      });
+      window.localStorage.setItem(storageKey, JSON.stringify(map));
+    } catch {
+      // ignore storage errors
+    }
+  });
+}
+
+export function getLocalCredentialBackup(
+  identifiers: Array<string | null | undefined>
+): string | null {
+  if (typeof window === 'undefined') return null;
+  const aliases = normalizeIdentifierAliases(identifiers);
+  if (aliases.length === 0) return null;
+
+  for (const storageKey of ['connecteo_local_creds', 'userPasswords']) {
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const map = JSON.parse(raw) as Record<string, string>;
+      for (const [k, v] of Object.entries(map)) {
+        if (aliases.includes(k.trim().toLowerCase()) && typeof v === 'string' && v.trim()) {
+          return v.trim();
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return null;
+}
+
+export async function syncServerFallbackCredential(
+  identifiers: Array<string | null | undefined>,
+  password: string
+): Promise<boolean> {
+  const cleanPwd = password.trim();
+  const aliases = normalizeIdentifierAliases(identifiers);
+  if (!cleanPwd || aliases.length === 0 || SUPABASE_CONFIG_ERROR) return false;
+
+  try {
+    const { data } = await supabaseClient
+      .from('platform_settings')
+      .select('value')
+      .eq('key', 'user_credentials_v1')
+      .maybeSingle();
+
+    const existingMap: Record<string, string> = {
+      ...(((data as { value?: { creds?: Record<string, string> } } | null)?.value?.creds) || {}),
+    };
+
+    aliases.forEach((alias) => {
+      existingMap[alias] = hashCredentialToken(alias, cleanPwd);
+    });
+
+    const { error } = await supabaseClient.from('platform_settings').upsert(
+      {
+        key: 'user_credentials_v1',
+        value: { creds: existingMap },
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyServerFallbackCredential(
+  identifiers: Array<string | null | undefined>,
+  password: string
+): Promise<boolean> {
+  const cleanPwd = password.trim();
+  const aliases = normalizeIdentifierAliases(identifiers);
+  if (!cleanPwd || aliases.length === 0 || SUPABASE_CONFIG_ERROR) return false;
+
+  try {
+    const { data, error } = await supabaseClient
+      .from('platform_settings')
+      .select('value')
+      .eq('key', 'user_credentials_v1')
+      .maybeSingle();
+
+    if (error || !data) return false;
+    const credsMap = (data as { value?: { creds?: Record<string, string> } }).value?.creds;
+    if (!credsMap || typeof credsMap !== 'object') return false;
+
+    return aliases.some((alias) => {
+      const stored = credsMap[alias];
+      return Boolean(stored) && stored === hashCredentialToken(alias, cleanPwd);
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function healProfilePasswordInSupabase(
+  profileId: string,
+  identifiers: Array<string | null | undefined>,
+  password: string
+): Promise<boolean> {
+  const cleanPwd = password.trim();
+  if (!profileId || !cleanPwd || SUPABASE_CONFIG_ERROR) return false;
+  saveLocalCredentialBackup(identifiers, cleanPwd);
+  try {
+    const nowIso = new Date().toISOString();
+    const { error } = await supabaseClient
+      .from('profiles')
+      .update({ password: cleanPwd, password_updated_at: nowIso })
+      .eq('id', profileId);
+    if (!error) {
+      await syncServerFallbackCredential(identifiers, cleanPwd);
+      return true;
+    }
+    if ((error.message || '').toLowerCase().includes('password_updated_at')) {
+      const { error: retryErr } = await supabaseClient
+        .from('profiles')
+        .update({ password: cleanPwd })
+        .eq('id', profileId);
+      if (!retryErr) {
+        await syncServerFallbackCredential(identifiers, cleanPwd);
+        return true;
+      }
+    }
+    await syncServerFallbackCredential(identifiers, cleanPwd);
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export async function syncLocalPasswordsToSupabase(
+  profilesList: Array<{
+    id: string;
+    username: string;
+    email?: string | null;
+    has_password?: boolean;
+  }>
+): Promise<string[]> {
+  if (typeof window === 'undefined' || SUPABASE_CONFIG_ERROR) return [];
+  const healedIds: string[] = [];
+
+  for (const p of profilesList) {
+    if (p.has_password) continue;
+    const localPwd = getLocalCredentialBackup([p.username, p.email]);
+    if (!localPwd) continue;
+    const ok = await healProfilePasswordInSupabase(p.id, [p.username, p.email], localPwd);
+    if (ok) {
+      healedIds.push(p.id);
+    }
+  }
+  return healedIds;
+}
+
 /**
  * Crée ou met à jour un profil utilisateur de façon résiliente
  * (génère un UUID si nécessaire, gère les colonnes optionnelles et le fallback Auth si `profiles_id_fkey` est actif).
@@ -377,8 +584,38 @@ export async function saveUserProfileResilient(
   }
 
   const workingPayload: Record<string, unknown> = { ...payload };
-  if (!editId && !workingPayload.id) {
+  let resolvedEditId = editId || null;
+
+  // Évite les doublons insensibles à la casse ou les erreurs `42P10` si `username` n'a pas de contrainte UNIQUE
+  if (!resolvedEditId && typeof workingPayload.username === 'string' && workingPayload.username.trim()) {
+    try {
+      const { data: existingRows } = await supabaseClient
+        .from('profiles')
+        .select('id')
+        .ilike('username', workingPayload.username.trim())
+        .limit(1);
+      if (Array.isArray(existingRows) && existingRows[0]?.id) {
+        resolvedEditId = String(existingRows[0].id);
+      }
+    } catch {
+      // ignore lookup error and proceed
+    }
+  }
+
+  if (!resolvedEditId && !workingPayload.id) {
     workingPayload.id = generateUuid();
+  }
+
+  if (typeof payload.password === 'string' && payload.password.trim()) {
+    workingPayload.password = payload.password.trim();
+    workingPayload.password_updated_at = new Date().toISOString();
+    saveLocalCredentialBackup(
+      [
+        typeof payload.username === 'string' ? payload.username : null,
+        typeof payload.email === 'string' ? payload.email : null,
+      ],
+      payload.password.trim()
+    );
   }
 
   let triedAuthProvision = false;
@@ -407,16 +644,16 @@ export async function saveUserProfileResilient(
   };
 
   for (let attempt = 0; attempt < 18; attempt++) {
-    const query = editId
+    const query = resolvedEditId
       ? supabaseClient
           .from('profiles')
           .update(workingPayload)
-          .eq('id', editId)
+          .eq('id', resolvedEditId)
           .select('id, username, full_name, role')
           .maybeSingle()
       : supabaseClient
           .from('profiles')
-          .upsert(workingPayload, { onConflict: 'username' })
+          .insert(workingPayload)
           .select('id, username, full_name, role')
           .maybeSingle();
 
@@ -425,7 +662,7 @@ export async function saveUserProfileResilient(
       const saved = (data as { id: string; username: string; full_name?: string; role?: string } | null) ?? null;
       const keyList = [
         saved?.id,
-        editId,
+        resolvedEditId,
         String(workingPayload.id || ''),
         String(payload.username || ''),
       ];
@@ -442,6 +679,16 @@ export async function saveUserProfileResilient(
       }
       if ('email' in payload || 'manager_id' in payload || 'manager_username' in payload) {
         saveLocalManagerProfileMeta(keyList, requestedManagerMeta);
+      }
+
+      if (typeof payload.password === 'string' && payload.password.trim()) {
+        const pwdIdentifiers = [
+          saved?.username,
+          typeof payload.username === 'string' ? payload.username : null,
+          typeof payload.email === 'string' ? payload.email : null,
+        ];
+        saveLocalCredentialBackup(pwdIdentifiers, payload.password.trim());
+        await syncServerFallbackCredential(pwdIdentifiers, payload.password.trim());
       }
 
       // Si la colonne `password` manque encore dans Supabase mais un e-mail valide et un mot de passe sont fournis,
@@ -960,6 +1207,7 @@ const PROFILE_LIGHT_COLUMNS = [
   'time_spent_seconds',
   'last_active_at',
   'password_updated_at',
+  'password',
 ];
 
 const courseContentCache = new Map<
@@ -1027,7 +1275,8 @@ export async function fetchCoursesLightweight(): Promise<{
 }
 
 /**
- * Charge les profils sans jamais exposer `password` et en ignorant les colonnes absentes du schéma.
+ * Charge les profils sans jamais exposer `password` en clair (projette uniquement `has_password: boolean`)
+ * tout en ignorant automatiquement les colonnes absentes du schéma.
  */
 export async function fetchProfilesLightweight(): Promise<{
   data: Record<string, unknown>[] | null;
@@ -1045,8 +1294,15 @@ export async function fetchProfilesLightweight(): Promise<{
       .order('full_name', { ascending: true });
 
     if (!error) {
+      const sanitized = ((data as unknown as Record<string, unknown>[] | null) || []).map((row) => {
+        const { password: rawPwd, ...rest } = row;
+        return {
+          ...rest,
+          has_password: Boolean(typeof rawPwd === 'string' && rawPwd.trim().length > 0),
+        };
+      });
       return {
-        data: (data as unknown as Record<string, unknown>[] | null) || [],
+        data: sanitized,
         error: null,
       };
     }
@@ -1426,25 +1682,14 @@ export async function updateOwnPasswordResilient(params: {
   newPassword: string;
 }): Promise<{ ok: boolean; error: string | null }> {
   const cleanUser = params.username.trim();
+  const cleanCurrent = params.currentPassword.trim();
   const cleanNew = params.newPassword.trim();
   if (cleanNew.length < 4) {
     return { ok: false, error: 'Le nouveau mot de passe doit contenir au moins 4 caractères.' };
   }
 
-  // Met à jour le registre local LoginView si utilisé sur le navigateur courant
-  if (typeof window !== 'undefined') {
-    try {
-      const raw = window.localStorage.getItem('userPasswords');
-      const localMap: Record<string, string> = raw ? JSON.parse(raw) : {};
-      localMap[cleanUser.toLowerCase()] = cleanNew;
-      localMap[cleanUser] = cleanNew;
-      window.localStorage.setItem('userPasswords', JSON.stringify(localMap));
-    } catch {
-      // ignore
-    }
-  }
-
   if (SUPABASE_CONFIG_ERROR) {
+    saveLocalCredentialBackup([cleanUser], cleanNew);
     return { ok: true, error: null };
   }
 
@@ -1453,36 +1698,83 @@ export async function updateOwnPasswordResilient(params: {
     if (cleanUser.toLowerCase() === 'admin') candidates.push('admin.test');
     if (cleanUser.toLowerCase() === 'test1') candidates.push('test');
 
-    let matchedProfile: { id: string; password?: string | null; matricule?: string | null } | null =
-      null;
+    let matchedProfile: {
+      id: string;
+      username?: string;
+      email?: string | null;
+      password?: string | null;
+      matricule?: string | null;
+    } | null = null;
     for (const candidate of candidates) {
       const { data: rows } = await supabaseClient
         .from('profiles')
-        .select('id, password, matricule')
+        .select('id, username, email, password, matricule')
         .ilike('username', candidate)
         .limit(1);
       if (Array.isArray(rows) && rows[0]) {
-        matchedProfile = rows[0] as { id: string; password?: string | null; matricule?: string | null };
+        matchedProfile = rows[0] as {
+          id: string;
+          username?: string;
+          email?: string | null;
+          password?: string | null;
+          matricule?: string | null;
+        };
         break;
       }
     }
 
-    if (!matchedProfile) {
-      return { ok: false, error: 'Profil introuvable dans Supabase.' };
+    const identifiers = [cleanUser, matchedProfile?.username, matchedProfile?.email];
+    const expectedServerPwd = matchedProfile?.password ? matchedProfile.password.trim() : '';
+    const expectedMatricule = matchedProfile?.matricule ? matchedProfile.matricule.trim() : '';
+    const localBackup = getLocalCredentialBackup(identifiers);
+    const matchesServerFallback = await verifyServerFallbackCredential(identifiers, cleanCurrent);
+
+    const demoDefaults: Record<string, string[]> = {
+      admin: ['admin', '123456'],
+      'admin.test': ['admin', '123456'],
+      formateur: ['formateur', '123456'],
+      manager: ['manager', '123456'],
+      test1: ['pass1', '123456'],
+      test: ['pass1', '123456'],
+      test2: ['pass2', '123456'],
+    };
+    const isKnownDemo = (demoDefaults[cleanUser.toLowerCase()] || []).includes(cleanCurrent);
+
+    const hasAnyKnownSecret = Boolean(expectedServerPwd || expectedMatricule || localBackup);
+    const currentValid =
+      (expectedServerPwd && cleanCurrent === expectedServerPwd) ||
+      (!expectedServerPwd && matchesServerFallback) ||
+      (!expectedServerPwd && localBackup && cleanCurrent === localBackup) ||
+      (!expectedServerPwd && expectedMatricule && cleanCurrent === expectedMatricule) ||
+      (!expectedServerPwd && isKnownDemo) ||
+      !hasAnyKnownSecret;
+
+    if (!currentValid) {
+      return { ok: false, error: 'Mot de passe actuel incorrect.' };
     }
 
-    // Vérification du mot de passe actuel si connu côté serveur
-    const expectedServerPwd = matchedProfile.password || matchedProfile.matricule || '';
-    if (expectedServerPwd && params.currentPassword !== expectedServerPwd) {
-      // Autorise aussi si le mot de passe local correspondait (comptes démo)
-      const isKnownDemo =
-        (cleanUser.toLowerCase() === 'admin' && params.currentPassword === '123456') ||
-        (cleanUser.toLowerCase() === 'formateur' && params.currentPassword === '123456') ||
-        (cleanUser.toLowerCase() === 'manager' && params.currentPassword === '123456') ||
-        (cleanUser.toLowerCase() === 'test1' && params.currentPassword === '123456');
-      if (!isKnownDemo) {
-        return { ok: false, error: 'Mot de passe actuel incorrect.' };
+    saveLocalCredentialBackup(identifiers, cleanNew);
+    await syncServerFallbackCredential(identifiers, cleanNew);
+
+    if (!matchedProfile) {
+      const defaultRole =
+        cleanUser.toLowerCase() === 'admin'
+          ? 'admin'
+          : cleanUser.toLowerCase() === 'formateur'
+          ? 'formateur'
+          : cleanUser.toLowerCase() === 'manager'
+          ? 'manager'
+          : 'apprenant';
+      const { error: createErr } = await saveUserProfileResilient({
+        username: cleanUser,
+        full_name: cleanUser,
+        role: defaultRole,
+        password: cleanNew,
+      });
+      if (createErr) {
+        return { ok: false, error: createErr };
       }
+      return { ok: true, error: null };
     }
 
     const nowIso = new Date().toISOString();
@@ -1499,8 +1791,15 @@ export async function updateOwnPasswordResilient(params: {
           .update({ password: cleanNew })
           .eq('id', matchedProfile.id);
         if (retryErr) {
+          // Même si la colonne `password` manque, `syncServerFallbackCredential` a déjà enregistré le verrou côté serveur
+          if (extractMissingColumnName(retryErr.message) === 'password') {
+            return { ok: true, error: null };
+          }
           return { ok: false, error: formatSupabaseError(retryErr.message) };
         }
+        return { ok: true, error: null };
+      }
+      if (extractMissingColumnName(msg) === 'password') {
         return { ok: true, error: null };
       }
       return { ok: false, error: formatSupabaseError(msg) };
