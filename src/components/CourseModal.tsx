@@ -1555,17 +1555,17 @@ export const CourseModal: React.FC<CourseModalProps> = ({
                   </div>
                   <div>
                     <label className="block text-[11px] font-bold text-[#243238] mb-1">
-                      Tentatives max (0 = illimité)
+                      Tentatives max (défaut : 2)
                     </label>
                     <input
                       type="number"
-                      min={0}
+                      min={1}
                       max={20}
                       value={quizSettings.maxAttempts}
                       onChange={(e) =>
                         setQuizSettings((prev) => ({
                           ...prev,
-                          maxAttempts: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
+                          maxAttempts: Math.max(1, Math.min(20, Number(e.target.value) || 2)),
                         }))
                       }
                       className="w-full h-9 px-3 rounded-lg border border-[#dce7e9] bg-white text-xs font-semibold"

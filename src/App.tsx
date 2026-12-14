@@ -7,6 +7,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import type {
   Course,
   CourseEvaluation,
+  CourseReassignmentRecord,
   EnrollmentGroup,
   EnrollmentRequest,
   LearningPath,
@@ -17,15 +18,18 @@ import type {
 import {
   ensureUserProfile,
   fetchCourseEvaluationsResilient,
+  fetchCourseReassignmentsResilient,
   fetchCoursesLightweight,
   fetchGlobalThemeSetting,
   fetchLearningPathsResilient,
   fetchProfilesLightweight,
+  findMatchingReassignmentRecord,
   formatSupabaseError,
   hydrateCourseFullContent,
   invalidateCourseContentCache,
   isSupabaseNetworkError,
   isSupabasePermissionError,
+  reassignCourseForLearnerResilient,
   saveEnrollmentRequestResilient,
   saveGlobalThemeSetting,
   saveLocalCredentialBackup,
@@ -129,6 +133,7 @@ export default function App() {
   const [pendingRequests, setPendingRequests] = useState<EnrollmentRequest[]>([]);
   const [learningPaths, setLearningPaths] = useState<LearningPath[]>([]);
   const [evaluations, setEvaluations] = useState<CourseEvaluation[]>([]);
+  const [reassignments, setReassignments] = useState<CourseReassignmentRecord[]>([]);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [firstLoginPromptMode, setFirstLoginPromptMode] = useState<
     'optional' | 'required' | null
@@ -236,12 +241,14 @@ export default function App() {
         if (isLearnerOnly) {
           // Mode haute concurrence (500+ apprenants simultanés) :
           // Chaque apprenant ne charge QUE les métadonnées légères des cours et SES propres lignes.
-          const [coursesRes, ensuredRes, pathsRes] = await Promise.all([
+          const [coursesRes, ensuredRes, pathsRes, reassignmentsRes] = await Promise.all([
             fetchCoursesLightweight(),
             ensureUserProfile(activeUser),
             fetchLearningPathsResilient(),
+            fetchCourseReassignmentsResilient(),
           ]);
           setLearningPaths(pathsRes);
+          setReassignments(reassignmentsRes);
 
           const firstError =
             coursesRes.error || (ensuredRes.error ? { message: ensuredRes.error } : null);
@@ -372,7 +379,7 @@ export default function App() {
             loadedCourses.forEach((c) => {
               const match = myProgress.find((p) => p.course_id === c.id);
               if (match) {
-                c.progress = match.completed ? 100 : 0;
+                c.progress = match.completed && match.passed !== false ? 100 : 0;
                 c.score = match.score ?? null;
               }
             });
@@ -388,7 +395,7 @@ export default function App() {
         }
 
         // Mode Gestion (Admin / Formateur / Manager) : colonnes allégées sans blobs HTML/vidéos ni mots de passe
-        const [coursesRes, enrollmentsRes, profilesRes, progressRes, pathsRes, evalsRes] =
+        const [coursesRes, enrollmentsRes, profilesRes, progressRes, pathsRes, evalsRes, reassignmentsRes] =
           await Promise.all([
             fetchCoursesLightweight(),
             supabaseClient.from('enrollments').select(`
@@ -399,9 +406,11 @@ export default function App() {
             supabaseClient.from('progress').select('*').order('completed_at', { ascending: false }),
             fetchLearningPathsResilient(),
             fetchCourseEvaluationsResilient(),
+            fetchCourseReassignmentsResilient(),
           ]);
         setLearningPaths(pathsRes);
         setEvaluations(evalsRes);
+        setReassignments(reassignmentsRes);
 
         const firstError =
           coursesRes.error || enrollmentsRes.error || profilesRes.error || progressRes.error;
@@ -562,7 +571,7 @@ export default function App() {
           loadedCourses.forEach((c) => {
             const match = myProgress.find((p) => p.course_id === c.id);
             if (match) {
-              c.progress = match.completed ? 100 : 0;
+              c.progress = match.completed && match.passed !== false ? 100 : 0;
               c.score = match.score ?? null;
             }
           });
@@ -896,13 +905,17 @@ export default function App() {
 
   const refreshNotifications = async () => {
     setNotifLoading(true);
-    const { data } = await supabaseClient
-      .from('enrollment_requests')
-      .select(
-        'id, user_id, course_id, reason, status, created_at, profiles:user_id (full_name, matricule, bu, fonction), courses:course_id (title, duree)'
-      )
-      .eq('status', 'pending')
-      .order('created_at', { ascending: false });
+    const [{ data }, latestReassignments] = await Promise.all([
+      supabaseClient
+        .from('enrollment_requests')
+        .select(
+          'id, user_id, course_id, reason, status, created_at, profiles:user_id (full_name, matricule, bu, fonction), courses:course_id (title, duree)'
+        )
+        .eq('status', 'pending')
+        .order('created_at', { ascending: false }),
+      fetchCourseReassignmentsResilient(),
+    ]);
+    setReassignments(latestReassignments);
     const hydrated = ((data as unknown as EnrollmentRequest[] | null) || []).map((r) =>
       mergeRequestWithWorkflowMeta(r, profiles, courses)
     );
@@ -920,6 +933,34 @@ export default function App() {
         : hydrated;
     setPendingRequests(visibleRequests);
     setNotifLoading(false);
+  };
+
+  const handleReassignCourse = async (params: {
+    userId: string;
+    username?: string;
+    learnerName: string;
+    learnerEmail?: string | null;
+    learnerBu?: string | null;
+    courseId: number;
+    courseTitle: string;
+    passingScore?: number;
+    maxAttempts?: number;
+  }) => {
+    const res = await reassignCourseForLearnerResilient({
+      ...params,
+      reassignedBy: user?.name || user?.username || 'Formateur',
+      ensureEnrollment: true,
+    });
+    setReassignments((prev) => {
+      const idx = prev.findIndex((r) => r.key === res.record.key);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = res.record;
+        return next;
+      }
+      return [res.record, ...prev];
+    });
+    await loadAllData(user);
   };
 
   const handleNotifAction = async (
@@ -1307,6 +1348,12 @@ export default function App() {
             progressList.find((p) => p.course_id === playingCourse.course.id) ||
             null
           }
+          reassignmentRecord={findMatchingReassignmentRecord(
+            reassignments,
+            playingCourse.course.id,
+            [activeProfileMatch?.id, user.username]
+          )}
+          allProfiles={profiles}
           onBack={() => setPlayingCourse(null)}
           onCompleted={async () => {
             await loadAllData(user);
@@ -1322,6 +1369,11 @@ export default function App() {
   const canManage =
     user.role === 'admin' || user.role === 'formateur' || isManagerRole;
 
+  const pendingReassignments = useMemo(
+    () => reassignments.filter((r) => r.status === 'reassignment_required'),
+    [reassignments]
+  );
+
   const sidebarAlertsCount = useMemo(() => {
     if (!canManage) return 0;
     const scopedProf = isManagerRole
@@ -1329,13 +1381,36 @@ export default function App() {
           isLearnerAssignedToManager(p, activeProfileMatch, user.username)
         )
       : profiles;
-    return collectDeadlineAndExpiryAlerts({
+    const deadlineCount = collectDeadlineAndExpiryAlerts({
       profiles: scopedProf,
       courses,
       groups,
       progressList,
     }).length;
-  }, [canManage, isManagerRole, profiles, activeProfileMatch, user.username, courses, groups, progressList]);
+    const scopedIdSet = new Set(
+      scopedProf.flatMap((p) => [p.id, p.username].filter((v): v is string => Boolean(v)))
+    );
+    const reassignCount = isManagerRole
+      ? pendingReassignments.filter(
+          (r) =>
+            scopedIdSet.has(r.userId) || (r.username && scopedIdSet.has(r.username))
+        ).length
+      : pendingReassignments.length;
+    return deadlineCount + reassignCount;
+  }, [
+    canManage,
+    isManagerRole,
+    profiles,
+    activeProfileMatch,
+    user.username,
+    courses,
+    groups,
+    progressList,
+    pendingReassignments,
+  ]);
+
+  const pendingNotifCount =
+    pendingRequests.length + (!isManagerRole ? pendingReassignments.length : 0);
 
   const adminNav: NavItem[] = isManagerRole
     ? [
@@ -1390,7 +1465,7 @@ export default function App() {
         onSwitchWorkspace={
           canManage ? () => handleSwitchWorkspace() : undefined
         }
-        pendingNotifCount={pendingRequests.length}
+        pendingNotifCount={pendingNotifCount}
         onOpenNotifications={() => {
           setNotifOpen(true);
           void refreshNotifications();
@@ -1425,7 +1500,7 @@ export default function App() {
           }
           workspaceMode={workspaceMode}
           onSwitchWorkspace={canManage ? handleSwitchWorkspace : undefined}
-          pendingNotifCount={pendingRequests.length}
+          pendingNotifCount={pendingNotifCount}
           onOpenNotifications={() => {
             setNotifOpen(true);
             void refreshNotifications();
@@ -1524,6 +1599,8 @@ export default function App() {
               progressList={progressList}
               learningPaths={learningPaths}
               evaluations={evaluations}
+              reassignments={reassignments}
+              onReassignCourse={handleReassignCourse}
               onLearningPathsChanged={setLearningPaths}
               onNavigateTab={(tab) => setAdminTab(tab)}
               onAddCourse={() => {
@@ -1556,6 +1633,7 @@ export default function App() {
             userEnrollments={userEnrollments}
             userPendingRequests={userPendingRequests}
             learnerProgress={learnerProgress}
+            reassignments={reassignments}
             platformTimeSeconds={liveTimeStats.totalSeconds}
             todayTimeSeconds={liveTimeStats.todaySeconds}
             onNavigateTab={(tab) => setLearnerTab(tab)}
@@ -1605,6 +1683,8 @@ export default function App() {
         courses={courses}
         groups={groups}
         progressList={progressList}
+        reassignments={reassignments}
+        reassignedByName={user.name || user.username}
         onClose={() => setAssignCourse(null)}
         onAssigned={async () => {
           await loadAllData(user);
@@ -1616,6 +1696,7 @@ export default function App() {
         groups={groups}
         profiles={profiles}
         progressList={progressList}
+        reassignments={reassignments}
         onClose={() => setSessionCourse(null)}
         onUpdated={async () => {
           await loadAllData(user);
@@ -1626,10 +1707,24 @@ export default function App() {
         open={notifOpen}
         loading={notifLoading}
         requests={pendingRequests}
+        reassignments={pendingReassignments}
         currentUserRole={user.role}
         profiles={profiles}
         onClose={() => setNotifOpen(false)}
         onAction={handleNotifAction}
+        onReassignCourse={async (rec) => {
+          await handleReassignCourse({
+            userId: rec.userId,
+            username: rec.username,
+            learnerName: rec.learnerName,
+            learnerEmail: rec.learnerEmail,
+            learnerBu: rec.learnerBu,
+            courseId: rec.courseId,
+            courseTitle: rec.courseTitle,
+            passingScore: rec.passingScore,
+            maxAttempts: rec.maxAttempts,
+          });
+        }}
       />
 
       {canChangeTheme && (

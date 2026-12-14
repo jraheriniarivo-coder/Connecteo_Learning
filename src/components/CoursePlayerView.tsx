@@ -6,12 +6,20 @@ import {
   Clock,
   FileDown,
   Lock,
+  RotateCcw,
   ShieldAlert,
   Star,
 } from 'lucide-react';
-import type { Course, ProgressRecord, UserSession } from '../types';
+import type {
+  Course,
+  CourseReassignmentRecord,
+  Profile,
+  ProgressRecord,
+  UserSession,
+} from '../types';
 import {
   ensureUserProfile,
+  markCourseReassignmentRequiredResilient,
   saveCourseEvaluationResilient,
   saveCourseProgressResilient,
 } from '../lib/supabase';
@@ -19,7 +27,11 @@ import {
   downloadCourseCertificatePdf,
   downloadCourseCertificatePng,
 } from '../lib/certificate';
-import { getLocalPlatformTime } from '../lib/platformTimeTracker';
+import {
+  formatDurationSeconds,
+  getLocalPlatformTime,
+} from '../lib/platformTimeTracker';
+import { injectConnecteoCourseBridge } from '../lib/htmlCourseParser';
 import {
   checkQuizRetryLock,
   getQuizAttemptState,
@@ -27,12 +39,15 @@ import {
   prepareQuizQuestions,
   recordLocalQuizAttempt,
 } from '../lib/lmsEnhancements';
+import { dispatchReassignmentRequiredNotification } from '../lib/managerWorkflow';
 
 interface CoursePlayerViewProps {
   course: Course;
   user: UserSession;
   previewOnly?: boolean;
   existingProgress?: ProgressRecord | null;
+  reassignmentRecord?: CourseReassignmentRecord | null;
+  allProfiles?: Profile[];
   onBack: () => void;
   onCompleted: () => Promise<void>;
 }
@@ -68,6 +83,8 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
   user,
   previewOnly = false,
   existingProgress = null,
+  reassignmentRecord = null,
+  allProfiles = [],
   onBack,
   onCompleted,
 }) => {
@@ -78,11 +95,23 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [completedScore, setCompletedScore] = useState<number | null>(null);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [awaitingRetryConfirmation, setAwaitingRetryConfirmation] = useState(false);
+  const [iframeResetNonce, setIframeResetNonce] = useState(0);
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'warning' | 'error';
     text: string;
   } | null>(null);
   const openedAtRef = useRef<number>(Date.now());
+
+  const [htmlActiveSeconds, setHtmlActiveSeconds] = useState<number>(
+    existingProgress?.time_spent_seconds || 0
+  );
+  const [htmlProgressPct, setHtmlProgressPct] = useState<number>(
+    existingProgress?.completed && existingProgress?.passed !== false ? 100 : 0
+  );
+  const [htmlQuizScores, setHtmlQuizScores] = useState<
+    Array<{ id: string; label: string; percent: number }>
+  >([]);
 
   const quizSettings = useMemo(
     () => normalizeQuizSettings(course.quiz_settings),
@@ -90,7 +119,7 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
   );
 
   const [attemptState, setAttemptState] = useState(() =>
-    getQuizAttemptState(user.username, course.id, existingProgress)
+    getQuizAttemptState(user.username, course.id, existingProgress, reassignmentRecord)
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -105,9 +134,17 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
 
   useEffect(() => {
     openedAtRef.current = Date.now();
-    setAttemptState(getQuizAttemptState(user.username, course.id, existingProgress));
-    setCompletedScore(existingProgress?.completed ? existingProgress.score ?? 100 : null);
-  }, [course.id, user.username, existingProgress]);
+    setAttemptState(
+      getQuizAttemptState(user.username, course.id, existingProgress, reassignmentRecord)
+    );
+    const alreadyValidated = Boolean(
+      existingProgress?.completed && existingProgress?.passed !== false
+    );
+    setCompletedScore(alreadyValidated ? existingProgress?.score ?? 100 : null);
+    setHtmlActiveSeconds(existingProgress?.time_spent_seconds || 0);
+    setHtmlProgressPct(alreadyValidated ? 100 : 0);
+    setAwaitingRetryConfirmation(false);
+  }, [course.id, user.username, existingProgress, reassignmentRecord]);
 
   const retryLock = useMemo(
     () => checkQuizRetryLock(attemptState, quizSettings, nowMs),
@@ -124,10 +161,30 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
     course.html_content && (!course.modules || course.modules.length === 0)
   );
 
-  const hasAnyQuiz = useMemo(
-    () => Boolean(course.modules?.some((m) => m.type === 'quiz' && (m.questions?.length || 0) > 0)),
+  const bridgedHtmlContent = useMemo(() => {
+    if (!course.html_content) return '';
+    return injectConnecteoCourseBridge(course.html_content, {
+      courseId: course.id,
+      courseTitle: course.title,
+      passingScore: quizSettings.passingScore,
+    });
+  }, [course.html_content, course.id, course.title, quizSettings.passingScore]);
+
+  const htmlAvgScore = useMemo(() => {
+    if (htmlQuizScores.length === 0) return null;
+    const sum = htmlQuizScores.reduce((acc, q) => acc + Number(q.percent || 0), 0);
+    return Math.round(sum / htmlQuizScores.length);
+  }, [htmlQuizScores]);
+
+  const quizModuleIndices = useMemo(
+    () =>
+      (course.modules || [])
+        .map((m, idx) => (m.type === 'quiz' && (m.questions?.length || 0) > 0 ? idx : -1))
+        .filter((idx) => idx >= 0),
     [course.modules]
   );
+  const totalQuizModules = quizModuleIndices.length;
+  const hasAnyQuiz = totalQuizModules > 0;
 
   const shuffledQuizMap = useMemo(() => {
     const map = new Map<number, ReturnType<typeof prepareQuizQuestions>>();
@@ -146,31 +203,51 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
     return map;
   }, [course.modules, quizSettings, attemptState.attemptsUsed]);
 
-  const persistCompletion = async (score = 100, isQuizAttempt = false) => {
+  const persistCompletion = async (
+    score = 100,
+    isQuizAttempt = false,
+    options?: {
+      explicitTimeSeconds?: number;
+      intermediateOnly?: boolean;
+      quizCountLabel?: string;
+    }
+  ) => {
     const passed = !isQuizAttempt || score >= quizSettings.passingScore;
+    const isFinalAttempt = !options?.intermediateOnly;
 
     if (previewOnly) {
+      if (!isFinalAttempt) {
+        setStatusMessage({
+          type: 'success',
+          text: `Aperçu : ${options?.quizCountLabel || 'Quiz intermédiaire'} validé · Moyenne provisoire : ${score}%. Complétez tous les quiz pour le verdict final.`,
+        });
+        return;
+      }
       if (passed) {
         setCompletedScore(score);
         setStatusMessage({
           type: 'success',
-          text: `Aperçu validé (score simulé : ${score}%, seuil ${quizSettings.passingScore}%). En mode apprenant, la progression est enregistrée dans Supabase.`,
+          text: `Aperçu validé — Note finale : ${score}% · SUCCEED (seuil ${quizSettings.passingScore}%).`,
         });
       } else {
         setStatusMessage({
           type: 'warning',
-          text: `Aperçu : score ${score}% inférieur au seuil de validation requis (${quizSettings.passingScore}%).`,
+          text: `Aperçu : note finale ${score}% — FAILED (inférieur au seuil requis de ${quizSettings.passingScore}%).`,
         });
       }
       return;
     }
 
-    if (isQuizAttempt && retryLock.locked && !attemptState.passed) {
+    if (isQuizAttempt && isFinalAttempt && awaitingRetryConfirmation && !attemptState.passed) {
+      return;
+    }
+
+    if (isQuizAttempt && isFinalAttempt && retryLock.locked && !attemptState.passed) {
       setStatusMessage({
         type: 'error',
         text:
           retryLock.reason === 'max_attempts'
-            ? `Nombre maximal de tentatives atteint (${quizSettings.maxAttempts}).`
+            ? `Cours non validé (${attemptState.attemptsUsed}/${quizSettings.maxAttempts} tentatives échouées). Demandez à votre formateur de vous réaffecter ce cours.`
             : `Délai avant réessai actif : patientez ${formatCooldownSeconds(
                 retryLock.cooldownRemainingSeconds
               )}.`,
@@ -193,15 +270,16 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
       return;
     }
 
-    const updatedAttempt = isQuizAttempt
-      ? recordLocalQuizAttempt({
-          username: user.username,
-          courseId: course.id,
-          score,
-          passed,
-        })
-      : attemptState;
-    if (isQuizAttempt) {
+    const updatedAttempt =
+      isQuizAttempt && isFinalAttempt
+        ? recordLocalQuizAttempt({
+            username: user.username,
+            courseId: course.id,
+            score,
+            passed,
+          })
+        : attemptState;
+    if (isQuizAttempt && isFinalAttempt) {
       setAttemptState(updatedAttempt);
       setNowMs(Date.now());
     }
@@ -214,7 +292,12 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
       getLocalPlatformTime([profileData.id, user.username]).byCourseSeconds[
         String(course.id)
       ] || 0;
-    const totalCourseSeconds = Math.max(localCourseSec, sessionElapsedSec);
+    const totalCourseSeconds = Math.max(
+      localCourseSec,
+      sessionElapsedSec,
+      options?.explicitTimeSeconds || 0,
+      existingProgress?.time_spent_seconds || 0
+    );
 
     const { error } = await saveCourseProgressResilient(
       profileData.id,
@@ -222,8 +305,8 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
       score,
       totalCourseSeconds,
       {
-        completed: passed,
-        passed,
+        completed: isFinalAttempt && passed,
+        passed: isFinalAttempt && passed,
         attemptsCount: updatedAttempt.attemptsUsed,
         lastAttemptAt: updatedAttempt.lastAttemptAt || new Date().toISOString(),
       }
@@ -239,50 +322,192 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
       return;
     }
 
+    if (!isFinalAttempt) {
+      setStatusMessage({
+        type: 'success',
+        text: `${options?.quizCountLabel || 'Quiz intermédiaire'} enregistré · Moyenne provisoire : ${score}%. Poursuivez jusqu'au quiz final pour calculer la note finale.`,
+      });
+      return;
+    }
+
     if (passed) {
+      setAwaitingRetryConfirmation(false);
       setCompletedScore(score);
       setShowEvaluation(true);
       setStatusMessage({
         type: 'success',
-        text: `Formation validée (${score}% · seuil requis ${quizSettings.passingScore}%). Vous pouvez télécharger votre certificat officiel et donner votre avis.`,
+        text: `Formation terminée — Note finale : ${score}% · RÉUSSI (SUCCEED, seuil ${quizSettings.passingScore}%). Votre attestation officielle incluant la note est prête.`,
       });
       await onCompleted();
     } else {
-      const rem =
-        quizSettings.maxAttempts > 0
-          ? Math.max(0, quizSettings.maxAttempts - updatedAttempt.attemptsUsed)
-          : null;
-      const remText =
-        rem === null
-          ? 'Vous pouvez retenter le quiz.'
-          : rem > 0
-          ? `Tentatives restantes : ${rem}.`
-          : 'Nombre maximal de tentatives atteint.';
-      const cooldownText =
-        quizSettings.retryCooldownMinutes > 0 && (rem === null || rem > 0)
-          ? ` Délai d’attente avant réessai : ${quizSettings.retryCooldownMinutes} min.`
-          : '';
-      setStatusMessage({
-        type: 'warning',
-        text: `Score obtenu : ${score}%, inférieur au seuil requis (${quizSettings.passingScore}%). ${remText}${cooldownText}`,
-      });
+      const rem = Math.max(0, quizSettings.maxAttempts - updatedAttempt.attemptsUsed);
+      if (rem > 0) {
+        setAwaitingRetryConfirmation(true);
+        const cooldownText =
+          quizSettings.retryCooldownMinutes > 0
+            ? ` Délai d’attente avant réessai : ${quizSettings.retryCooldownMinutes} min.`
+            : '';
+        setStatusMessage({
+          type: 'warning',
+          text: `Note finale : ${score}% — ÉCHOUÉ (FAILED, seuil requis ${quizSettings.passingScore}%). Tentative ${updatedAttempt.attemptsUsed}/${quizSettings.maxAttempts} : vous pouvez repasser le cours (${rem} essai restant).${cooldownText}`,
+        });
+      } else {
+        setAwaitingRetryConfirmation(false);
+        const matchedLearnerProfile = allProfiles.find(
+          (p) =>
+            p.id === profileData.id ||
+            (p.username && p.username.toLowerCase() === user.username.toLowerCase())
+        );
+        const learnerBu = matchedLearnerProfile?.bu || null;
+        await markCourseReassignmentRequiredResilient({
+          userId: profileData.id,
+          username: user.username,
+          learnerName: user.name,
+          learnerEmail: user.email || null,
+          learnerBu,
+          courseId: course.id,
+          courseTitle: course.title,
+          attemptsFailed: updatedAttempt.attemptsUsed,
+          maxAttempts: quizSettings.maxAttempts,
+          lastScore: score,
+          passingScore: quizSettings.passingScore,
+        });
+        await dispatchReassignmentRequiredNotification({
+          course,
+          learner: {
+            id: profileData.id,
+            username: user.username,
+            full_name: user.name,
+            email: user.email || null,
+            bu: learnerBu || undefined,
+          },
+          allProfiles,
+          score,
+          attemptsUsed: updatedAttempt.attemptsUsed,
+          maxAttempts: quizSettings.maxAttempts,
+          passingScore: quizSettings.passingScore,
+        });
+        setStatusMessage({
+          type: 'error',
+          text: `Cours non validé (${updatedAttempt.attemptsUsed}/${quizSettings.maxAttempts} tentatives échouées · Dernière note : ${score}% < ${quizSettings.passingScore}%). Demandez à votre formateur de vous réaffecter ce cours — une notification lui a été envoyée automatiquement.`,
+        });
+      }
       await onCompleted();
     }
   };
 
+  const handleRetryCourse = () => {
+    setAnswers({});
+    setQuizResults({});
+    setHtmlQuizScores([]);
+    setStatusMessage(null);
+    setAwaitingRetryConfirmation(false);
+    setIframeResetNonce((n) => n + 1);
+    openedAtRef.current = Date.now();
+  };
+
+  const persistCompletionRef = useRef(persistCompletion);
+  persistCompletionRef.current = persistCompletion;
+
   useEffect(() => {
     if (!isHtmlCourse) return;
     const handleMessage = (event: MessageEvent) => {
-      if (event.data && event.data.type === 'COURSE_COMPLETED') {
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+
+      if (typeof data.timeSpentSeconds === 'number' && data.timeSpentSeconds > 0) {
+        setHtmlActiveSeconds((prev) => Math.max(prev, Math.round(data.timeSpentSeconds)));
+      }
+      if (typeof data.progressPercent === 'number') {
+        setHtmlProgressPct((prev) => Math.max(prev, Math.min(100, Math.round(data.progressPercent))));
+      }
+      if (Array.isArray(data.quizScores) && data.quizScores.length > 0) {
+        const normalized = data.quizScores
+          .filter((q: unknown): q is { id?: string; label?: string; percent?: number; score?: number } => Boolean(q && typeof q === 'object'))
+          .map((q: { id?: string; label?: string; percent?: number; score?: number }, idx: number) => ({
+            id: String(q.id || `quiz_${idx + 1}`),
+            label: String(q.label || `Quiz ${idx + 1}`),
+            percent: Math.max(0, Math.min(100, Math.round(Number(q.percent ?? q.score ?? 0)))),
+          }));
+        if (normalized.length > 0) {
+          setHtmlQuizScores(normalized);
+        }
+      }
+
+      if (data.type === 'COURSE_QUIZ_RESULT') {
+        const qId = String(data.quizId || `quiz_${Date.now()}`);
+        const qLabel = String(data.label || qId);
+        const qScore = Math.max(0, Math.min(100, Math.round(Number(data.score ?? 0))));
+        setHtmlQuizScores((prev) => {
+          const next = prev.filter((item) => item.id !== qId);
+          next.push({ id: qId, label: qLabel, percent: qScore });
+          return next;
+        });
+      }
+
+      if (data.type === 'COURSE_PROGRESS') {
+        if (typeof data.progress === 'number') {
+          setHtmlProgressPct((prev) => Math.max(prev, Math.min(100, Math.round(data.progress))));
+        }
+      }
+
+      if (data.type === 'COURSE_EVALUATION' && !previewOnly) {
+        const rOverall = Number(data.rating_overall ?? data.ratingOverall ?? 5);
+        const rClarity = Number(data.rating_clarity ?? data.ratingClarity ?? rOverall);
+        const rUtility = Number(data.rating_utility ?? data.ratingUtility ?? rOverall);
+        const commentText = typeof data.comment === 'string' ? data.comment.trim() : '';
+        void (async () => {
+          const { profile } = await ensureUserProfile(user);
+          await saveCourseEvaluationResilient({
+            course_id: course.id,
+            user_id: profile?.id || user.username,
+            username: user.username,
+            learner_name: user.name,
+            user_type: user.user_type || 'interne',
+            company_name: user.company_name || null,
+            rating_overall: Math.max(1, Math.min(5, Math.round(rOverall))),
+            rating_clarity: Math.max(1, Math.min(5, Math.round(rClarity))),
+            rating_utility: Math.max(1, Math.min(5, Math.round(rUtility))),
+            comment: commentText,
+            created_at: new Date().toISOString(),
+          });
+          setEvalSaved(true);
+        })();
+      }
+
+      if (data.type === 'COURSE_COMPLETED') {
+        const quizList: Array<{ percent?: number; score?: number }> = Array.isArray(data.quizScores)
+          ? data.quizScores
+          : [];
+        const averagedFromList =
+          quizList.length > 0
+            ? Math.round(
+                quizList.reduce(
+                  (acc, q) => acc + Number(q.percent ?? q.score ?? 0),
+                  0
+                ) / quizList.length
+              )
+            : null;
         const incomingScore =
-          typeof event.data.score === 'number' ? event.data.score : 100;
-        const hasScore = typeof event.data.score === 'number';
-        void persistCompletion(incomingScore, hasScore);
+          averagedFromList !== null
+            ? averagedFromList
+            : typeof data.score === 'number'
+            ? Math.round(data.score)
+            : 100;
+        const hasScore =
+          averagedFromList !== null || typeof data.score === 'number';
+        const explicitTimeSeconds =
+          typeof data.timeSpentSeconds === 'number' && data.timeSpentSeconds > 0
+            ? Math.round(data.timeSpentSeconds)
+            : undefined;
+        void persistCompletionRef.current(incomingScore, hasScore, {
+          explicitTimeSeconds,
+        });
       }
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [isHtmlCourse, course.id, user.username, retryLock.locked]);
+  }, [isHtmlCourse, course.id, user, previewOnly]);
 
   const validateQuiz = async (mIdx: number) => {
     const questions = shuffledQuizMap.get(mIdx) || course.modules?.[mIdx]?.questions;
@@ -332,14 +557,36 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
           )
         : percent;
 
-    await persistCompletion(avgPercent, true);
+    const allQuizzesDone =
+      totalQuizModules <= 1 || allQuizValues.length >= totalQuizModules;
+
+    await persistCompletion(avgPercent, true, {
+      intermediateOnly: !allQuizzesDone,
+      quizCountLabel: `Quiz ${allQuizValues.length}/${totalQuizModules}`,
+    });
   };
 
   const getFinalScore = () => {
+    if (isHtmlCourse) {
+      if (htmlAvgScore !== null) return htmlAvgScore;
+      return completedScore ?? 100;
+    }
     const values = Object.values(quizResults);
-    if (values.length === 0) return 100;
+    if (values.length === 0) return completedScore ?? 100;
     return Math.round(
       values.reduce((acc, r) => acc + r.percent, 0) / values.length
+    );
+  };
+
+  const getEffectiveTimeSpentSeconds = () => {
+    const sessionElapsedSec = Math.max(
+      1,
+      Math.round((Date.now() - openedAtRef.current) / 1000)
+    );
+    return Math.max(
+      existingProgress?.time_spent_seconds || 0,
+      htmlActiveSeconds,
+      sessionElapsedSec
     );
   };
 
@@ -351,7 +598,9 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
         courseTitle: course.title,
         theme: course.theme,
         courseId: course.id,
-        score: completedScore ?? 100,
+        score: completedScore ?? getFinalScore(),
+        passingScore: quizSettings.passingScore,
+        timeSpentSeconds: getEffectiveTimeSpentSeconds(),
         completedAt: existingProgress?.completed_at || new Date().toISOString(),
         duree: course.duree,
         companyName: user.user_type === 'externe' ? user.company_name : null,
@@ -386,9 +635,21 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
     setEvalSaved(true);
   };
 
+  const resolvedCompletionScore =
+    completedScore ??
+    (existingProgress?.completed && existingProgress?.passed !== false
+      ? existingProgress.score ?? 100
+      : null);
+  const canGenerateCertificate = resolvedCompletionScore !== null;
+  const isBlockedMaxAttempts =
+    !previewOnly &&
+    retryLock.locked &&
+    retryLock.reason === 'max_attempts' &&
+    !attemptState.passed;
+
   return (
     <div className="min-h-screen flex flex-col bg-[#f4f7f8]">
-      <header className="h-14 bg-white border-b border-[#e2ecee] px-4 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
+      <header className="h-14 bg-white border-b border-[#e2ecee] px-4 sm:px-8 flex items-center justify-between gap-3 sticky top-0 z-30">
         <button
           type="button"
           onClick={onBack}
@@ -403,21 +664,104 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
           {previewOnly ? ' · Mode aperçu' : ''}
         </div>
 
-        <button
-          type="button"
-          disabled={saving || (hasAnyQuiz && !completedScore && Object.keys(quizResults).length === 0)}
-          title={
-            hasAnyQuiz && !completedScore && Object.keys(quizResults).length === 0
-              ? 'Validez d’abord le quiz de fin de module'
-              : 'Terminer la formation'
-          }
-          onClick={() => persistCompletion(getFinalScore(), hasAnyQuiz)}
-          className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#096475] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-        >
-          <CheckCircle2 className="w-3.5 h-3.5" />
-          <span>{saving ? 'Enregistrement...' : 'Terminer le cours'}</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {reassignmentRecord?.status === 'reassigned' && !canGenerateCertificate && (
+            <span className="hidden md:inline-flex items-center px-2.5 py-1 rounded-md bg-[#eef4ff] text-[#3f5fb3] text-[11px] font-bold">
+              Réaffectation #{reassignmentRecord.reassignmentCount}
+            </span>
+          )}
+          {canGenerateCertificate && (
+            <button
+              type="button"
+              disabled={downloadingPdf}
+              onClick={() => void handleDownloadPdf()}
+              className="h-9 px-3 rounded-lg border border-[#096475] bg-[#eef8f7] hover:bg-[#096475] hover:text-white text-[#096475] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+            >
+              <Award className="w-3.5 h-3.5" />
+              <span>
+                {downloadingPdf
+                  ? 'PDF...'
+                  : `Attestation (${Math.round(resolvedCompletionScore)}%)`}
+              </span>
+            </button>
+          )}
+          {awaitingRetryConfirmation && !isBlockedMaxAttempts ? (
+            <button
+              type="button"
+              onClick={handleRetryCourse}
+              className="h-9 px-3.5 rounded-lg bg-[#d97706] hover:bg-[#b45309] text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>
+                Repasser le cours ({Math.min(quizSettings.maxAttempts, attemptState.attemptsUsed + 1)}/{quizSettings.maxAttempts})
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={
+                saving ||
+                isBlockedMaxAttempts ||
+                (hasAnyQuiz &&
+                  !completedScore &&
+                  Object.keys(quizResults).length < totalQuizModules)
+              }
+              title={
+                isBlockedMaxAttempts
+                  ? 'Cours non validé après 2 tentatives — réaffectation formateur requise'
+                  : hasAnyQuiz &&
+                    !completedScore &&
+                    Object.keys(quizResults).length < totalQuizModules
+                  ? `Validez d’abord tous les quiz (${Object.keys(quizResults).length}/${totalQuizModules})`
+                  : 'Terminer la formation'
+              }
+              onClick={() =>
+                persistCompletion(getFinalScore(), hasAnyQuiz || (isHtmlCourse && htmlAvgScore !== null), {
+                  explicitTimeSeconds: isHtmlCourse ? htmlActiveSeconds : undefined,
+                })
+              }
+              className="h-9 px-3.5 rounded-lg bg-[#00afa9] hover:bg-[#096475] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>{saving ? 'Enregistrement...' : 'Terminer le cours'}</span>
+            </button>
+          )}
+        </div>
       </header>
+
+      {isHtmlCourse && (
+        <div className="bg-[#f7fbfb] border-b border-[#e2ecee] px-4 sm:px-8 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#4b626d]">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-semibold text-[#096475]">
+              Suivi automatique Connecteo actif
+            </span>
+            <span className="tabular-nums">
+              Temps suivi : <strong>{formatDurationSeconds(htmlActiveSeconds)}</strong>
+            </span>
+            {htmlProgressPct > 0 && (
+              <span className="tabular-nums">
+                Avancement : <strong>{htmlProgressPct}%</strong>
+              </span>
+            )}
+            {htmlQuizScores.length > 0 && (
+              <span className="tabular-nums">
+                Quiz détectés ({htmlQuizScores.length}) · Moyenne :{' '}
+                <strong className={htmlAvgScore !== null && htmlAvgScore >= quizSettings.passingScore ? 'text-[#047857]' : 'text-[#b45309]'}>
+                  {htmlAvgScore}%
+                </strong>
+              </span>
+            )}
+          </div>
+          <span className="text-[#64767e]">
+            Statut :{' '}
+            <strong className={canGenerateCertificate ? 'text-[#047857]' : 'text-[#096475]'}>
+              {canGenerateCertificate
+                ? `Terminé · Note ${Math.round(resolvedCompletionScore)}%`
+                : 'En cours'}
+            </strong>
+          </span>
+        </div>
+      )}
 
       {statusMessage && (
         <div
@@ -430,7 +774,19 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
           }`}
         >
           <span>{statusMessage.text}</span>
-          {statusMessage.type === 'success' && completedScore !== null && (
+          {statusMessage.type === 'warning' && awaitingRetryConfirmation && !isBlockedMaxAttempts && (
+            <button
+              type="button"
+              onClick={handleRetryCourse}
+              className="h-8 px-3.5 rounded-lg bg-[#d97706] hover:bg-[#b45309] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>
+                Repasser le cours (Tentative {Math.min(quizSettings.maxAttempts, attemptState.attemptsUsed + 1)}/{quizSettings.maxAttempts})
+              </span>
+            </button>
+          )}
+          {statusMessage.type === 'success' && canGenerateCertificate && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -439,7 +795,11 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
                 className="h-8 px-3 rounded-lg bg-[#096475] hover:bg-[#064a57] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <FileDown className="w-3.5 h-3.5" />
-                <span>{downloadingPdf ? 'Génération PDF...' : 'Certificat PDF (QR)'}</span>
+                <span>
+                  {downloadingPdf
+                    ? 'Génération PDF...'
+                    : `Certificat PDF (${Math.round(resolvedCompletionScore)}%)`}
+                </span>
               </button>
               <button
                 type="button"
@@ -448,7 +808,9 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
                     learnerName: user.name,
                     courseTitle: course.title,
                     theme: course.theme,
-                    score: completedScore,
+                    score: resolvedCompletionScore,
+                    passingScore: quizSettings.passingScore,
+                    timeSpentSeconds: getEffectiveTimeSpentSeconds(),
                   })
                 }
                 className="h-8 px-3 rounded-lg border border-[#096475] bg-white hover:bg-[#f2f9f9] text-[#096475] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
@@ -562,13 +924,49 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
       )}
 
       {isHtmlCourse ? (
-        <iframe
-          title={course.title}
-          srcDoc={course.html_content || ''}
-          allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
-          allowFullScreen
-          className="w-full flex-1 border-0 bg-white min-h-[calc(100vh-3.5rem)]"
-        />
+        isBlockedMaxAttempts ? (
+          <main className="max-w-2xl w-full mx-auto px-4 sm:px-6 py-12">
+            <div className="bg-white border border-[#f2c6c8] rounded-2xl p-6 sm:p-8 space-y-4 shadow-sm">
+              <div className="flex items-start gap-3">
+                <span className="w-11 h-11 rounded-xl bg-[#fdecec] text-[#b81d24] flex items-center justify-center shrink-0">
+                  <Lock className="w-5 h-5" />
+                </span>
+                <div className="space-y-1">
+                  <p className="text-xs font-extrabold uppercase tracking-wider text-[#b81d24]">
+                    Cours non validé · {attemptState.attemptsUsed}/{quizSettings.maxAttempts} tentatives échouées
+                  </p>
+                  <h2 className="text-lg font-extrabold text-[#172b36]">
+                    Demandez à votre formateur de réaffecter ce cours
+                  </h2>
+                </div>
+              </div>
+              <p className="text-sm text-[#46575c] leading-relaxed">
+                Vous n&apos;avez pas atteint la note minimale requise ({quizSettings.passingScore}%) lors de vos {quizSettings.maxAttempts} tentatives
+                {typeof attemptState.bestScore === 'number' ? ` (meilleur score obtenu : ${attemptState.bestScore}%)` : ''}.
+                Une notification a été envoyée automatiquement à votre formateur afin qu&apos;il puisse réaffecter ce module.
+              </p>
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="h-10 px-4 rounded-lg bg-[#096475] hover:bg-[#064a57] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Retour à mon espace</span>
+                </button>
+              </div>
+            </div>
+          </main>
+        ) : (
+          <iframe
+            key={`${course.id}-${iframeResetNonce}`}
+            title={course.title}
+            srcDoc={bridgedHtmlContent}
+            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+            allowFullScreen
+            className="w-full flex-1 border-0 bg-white min-h-[calc(100vh-5.5rem)]"
+          />
+        )
       ) : (
         <main className="max-w-4xl w-full mx-auto px-4 sm:px-6 py-8 space-y-6">
           <div
@@ -677,7 +1075,7 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
                             <>
                               <Lock className="w-4 h-4 shrink-0" />
                               <span>
-                                Vous avez utilisé toutes vos tentatives ({quizSettings.maxAttempts}) pour ce quiz. Contactez votre formateur ou administrateur pour débloquer un nouvel essai.
+                                Cours non validé ({attemptState.attemptsUsed}/{quizSettings.maxAttempts} tentatives échouées). Demandez à votre formateur de vous réaffecter ce cours — une notification lui a déjà été envoyée.
                               </span>
                             </>
                           ) : (
@@ -767,14 +1165,25 @@ export const CoursePlayerView: React.FC<CoursePlayerViewProps> = ({
                           })}
 
                           <div className="flex flex-wrap items-center gap-4">
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() => validateQuiz(mIdx)}
-                              className="h-9 px-4 rounded-lg bg-[#096475] hover:bg-[#064a57] text-white text-xs font-bold cursor-pointer"
-                            >
-                              Valider le quiz
-                            </button>
+                            {awaitingRetryConfirmation && !isBlockedMaxAttempts ? (
+                              <button
+                                type="button"
+                                onClick={handleRetryCourse}
+                                className="h-9 px-4 rounded-lg bg-[#d97706] hover:bg-[#b45309] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>Repasser le cours</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => validateQuiz(mIdx)}
+                                className="h-9 px-4 rounded-lg bg-[#096475] hover:bg-[#064a57] text-white text-xs font-bold cursor-pointer"
+                              >
+                                Valider le quiz
+                              </button>
+                            )}
                             {quizResults[mIdx] && (
                               <span
                                 className={`text-sm font-bold tabular-nums inline-flex items-center gap-1.5 ${

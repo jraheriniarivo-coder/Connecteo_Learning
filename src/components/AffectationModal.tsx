@@ -1,18 +1,31 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { X, Clock } from 'lucide-react';
-import type { Course, EnrollmentGroup, Profile, ProgressRecord } from '../types';
-import { supabaseClient } from '../lib/supabase';
+import { X, Clock, RotateCcw, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import type {
+  Course,
+  CourseReassignmentRecord,
+  EnrollmentGroup,
+  Profile,
+  ProgressRecord,
+} from '../types';
+import {
+  findMatchingReassignmentRecord,
+  reassignCourseForLearnerResilient,
+  supabaseClient,
+} from '../lib/supabase';
 import { parseDurationHours } from '../lib/i18n';
 import {
   buildLearnerTimersMap,
   formatHoursToHm,
 } from '../lib/learningTimer';
+import { normalizeQuizSettings } from '../lib/lmsEnhancements';
 
 interface AffectationModalProps {
   course: Course | null;
   courses?: Course[];
   groups?: EnrollmentGroup[];
   progressList?: ProgressRecord[];
+  reassignments?: CourseReassignmentRecord[];
+  reassignedByName?: string;
   onClose: () => void;
   onAssigned: () => Promise<void>;
 }
@@ -22,6 +35,8 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
   courses = [],
   groups = [],
   progressList = [],
+  reassignments = [],
+  reassignedByName = 'Formateur',
   onClose,
   onAssigned,
 }) => {
@@ -79,9 +94,96 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
     [profiles, buFilter]
   );
 
+  const quizSettings = useMemo(
+    () => normalizeQuizSettings(course?.quiz_settings),
+    [course]
+  );
+
+  const participantStatusMap = useMemo(() => {
+    const map: Record<
+      string,
+      {
+        alreadyAssigned: boolean;
+        isPassed: boolean;
+        isReassignRequired: boolean;
+        isReassignedBefore: boolean;
+        reassignmentCount: number;
+        attemptsUsed: number;
+        lastScore: number | null;
+        reassignRec: CourseReassignmentRecord | null;
+      }
+    > = {};
+    if (!course) return map;
+
+    const assignedGroupUserIds = new Set<string>();
+    groups
+      .filter((g) => g.coursId === course.id)
+      .forEach((g) => {
+        g.participants.forEach((pt) => {
+          assignedGroupUserIds.add(String(pt.user_id || '').trim().toLowerCase());
+        });
+      });
+
+    profiles.forEach((p) => {
+      const idLow = p.id.trim().toLowerCase();
+      const userLow = (p.username || '').trim().toLowerCase();
+      const alreadyAssigned =
+        assignedGroupUserIds.has(idLow) || (Boolean(userLow) && assignedGroupUserIds.has(userLow));
+
+      const prog = progressList.find(
+        (r) =>
+          r.course_id === course.id &&
+          (r.user_id === p.id || (p.username && r.user_id === p.username))
+      );
+      const reassignRec = findMatchingReassignmentRecord(reassignments, course.id, [
+        p.id,
+        p.username,
+      ]);
+
+      const isPassed = Boolean(prog?.completed && prog?.passed !== false);
+      const attemptsUsed = Math.max(
+        Number(prog?.attempts_count) || 0,
+        reassignRec?.status === 'reassignment_required' ? reassignRec.attemptsFailed : 0
+      );
+      const isReassignRequired =
+        !isPassed &&
+        (reassignRec?.status === 'reassignment_required' ||
+          attemptsUsed >= quizSettings.maxAttempts);
+      const isReassignedBefore = Boolean(
+        reassignRec && reassignRec.reassignmentCount > 0 && !isPassed
+      );
+
+      map[p.id] = {
+        alreadyAssigned,
+        isPassed,
+        isReassignRequired,
+        isReassignedBefore,
+        reassignmentCount: reassignRec?.reassignmentCount || 0,
+        attemptsUsed,
+        lastScore:
+          typeof prog?.score === 'number'
+            ? prog.score
+            : reassignRec?.lastScore ?? null,
+        reassignRec,
+      };
+    });
+
+    return map;
+  }, [course, groups, profiles, progressList, reassignments, quizSettings.maxAttempts]);
+
   if (!course) return null;
 
   const courseDurationHours = parseDurationHours(course.duree);
+
+  const reassignRequiredIds = visibleProfiles
+    .filter((p) => participantStatusMap[p.id]?.isReassignRequired)
+    .map((p) => p.id);
+
+  const selectedReassignCount = selectedIds.filter(
+    (id) =>
+      participantStatusMap[id]?.isReassignRequired ||
+      participantStatusMap[id]?.isReassignedBefore
+  ).length;
 
   const toggleUser = (id: string) => {
     setSelectedIds((prev) =>
@@ -97,6 +199,13 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
       })
       .map((p) => p.id);
     setSelectedIds(ids);
+  };
+
+  const selectReassignNeeded = () => {
+    setSelectedIds(reassignRequiredIds);
+    if (!groupName.trim()) {
+      setGroupName(`Réaffectation ${new Date().toLocaleDateString('fr-FR')}`);
+    }
   };
 
   const handleAssign = async () => {
@@ -123,28 +232,50 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
     }));
 
     const { error: insertErr } = await supabaseClient.from('enrollments').insert(rows);
-    setSubmitting(false);
-
     if (insertErr) {
+      setSubmitting(false);
       setError(`Erreur d'affectation : ${insertErr.message}`);
       return;
     }
 
+    for (const userId of selectedIds) {
+      const st = participantStatusMap[userId];
+      if (st?.isReassignRequired || st?.isReassignedBefore) {
+        const prof = profiles.find((p) => p.id === userId);
+        if (prof) {
+          await reassignCourseForLearnerResilient({
+            userId: prof.id,
+            username: prof.username,
+            learnerName: prof.full_name || prof.username,
+            learnerEmail: prof.email ?? null,
+            learnerBu: prof.bu ?? null,
+            courseId: course.id,
+            courseTitle: course.title,
+            passingScore: quizSettings.passingScore,
+            maxAttempts: quizSettings.maxAttempts,
+            reassignedBy: reassignedByName,
+            ensureEnrollment: false,
+          });
+        }
+      }
+    }
+
+    setSubmitting(false);
     await onAssigned();
     onClose();
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0d272c]/50 backdrop-blur-[3px] p-4">
-      <div className="w-full max-w-4xl max-h-[90vh] bg-white rounded-2xl border border-[#dce7e9] shadow-2xl flex flex-col overflow-hidden">
+      <div className="w-full max-w-5xl max-h-[90vh] bg-white rounded-2xl border border-[#dce7e9] shadow-2xl flex flex-col overflow-hidden">
         <div className="px-6 py-4 border-b border-[#e5eeee] flex items-center justify-between bg-[#f8fbfb]">
           <div>
             <h3 className="text-base font-bold text-[#096475]">
-              Affecter des participants
+              Affecter / Réaffecter des participants
             </h3>
             <p className="text-xs text-[#6f7d81]">
               {course.title} · Durée comptabilisée : {course.duree} (+
-              {formatHoursToHm(courseDurationHours)})
+              {formatHoursToHm(courseDurationHours)}) · Seuil {quizSettings.passingScore}% ({quizSettings.maxAttempts} essais)
             </p>
           </div>
           <button
@@ -161,6 +292,19 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
           {error && (
             <div className="p-3 rounded-lg bg-[#fdf2f2] border border-[#f5c6cb] text-xs font-semibold text-[#c0392b]">
               {error}
+            </div>
+          )}
+
+          {selectedReassignCount > 0 && (
+            <div className="p-3.5 rounded-xl bg-[#fff8f0] border border-[#f2d0a7] text-xs text-[#7c4a12] flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#c05621]" />
+              <div>
+                <strong>Vérification réaffectation :</strong> {selectedReassignCount} participant(s)
+                sélectionné(s) ont déjà suivi ce cours sans obtenir la note minimale (2 échecs).
+                La validation réinitialisera automatiquement leur compteur de tentatives pour un
+                nouveau cycle de {quizSettings.maxAttempts} essais et marquera l&apos;affectation comme{' '}
+                <strong>Réaffectation</strong>.
+              </div>
             </div>
           )}
 
@@ -188,6 +332,17 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
                 <Clock className="w-3.5 h-3.5" />
                 <span>Cibler les apprenants &lt; 3h/mois</span>
               </button>
+
+              {reassignRequiredIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={selectReassignNeeded}
+                  className="h-9 px-3 rounded-lg border border-[#f4c6c8] bg-[#fdecec] hover:bg-[#fbd5d7] text-[#b81d24] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>À réaffecter (2 échecs) ({reassignRequiredIds.length})</span>
+                </button>
+              )}
             </div>
             <span className="text-xs font-semibold text-[#096475] tabular-nums">
               {selectedIds.length} sélectionné(s)
@@ -206,6 +361,7 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
                     <th className="py-2.5 px-3 w-10">Choix</th>
                     <th className="py-2.5 px-3">Nom complet</th>
                     <th className="py-2.5 px-3">BU / Fonction</th>
+                    <th className="py-2.5 px-3">Statut / Vérification</th>
                     <th className="py-2.5 px-3">Timer 3h / mois</th>
                     <th className="py-2.5 px-3">Alignement cours</th>
                   </tr>
@@ -213,13 +369,14 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
                 <tbody>
                   {visibleProfiles.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-6 text-center text-[#6f7d81]">
+                      <td colSpan={6} className="py-6 text-center text-[#6f7d81]">
                         Aucun collaborateur trouvé.
                       </td>
                     </tr>
                   ) : (
                     visibleProfiles.map((p) => {
                       const timer = timersMap[p.id];
+                      const st = participantStatusMap[p.id];
                       const isSelected = selectedIds.includes(p.id);
                       const projected = timer
                         ? timer.totalCoveredHours + (isSelected ? courseDurationHours : 0)
@@ -228,7 +385,9 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
                       return (
                         <tr
                           key={p.id}
-                          className="border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb]"
+                          className={`border-b border-[#edf3f4] last:border-0 hover:bg-[#f8fbfb] ${
+                            st?.isReassignRequired ? 'bg-[#fff9f9]' : ''
+                          }`}
                         >
                           <td className="py-2.5 px-3">
                             <input
@@ -250,6 +409,55 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
                           </td>
                           <td className="py-2.5 px-3 text-[#5d6c71]">
                             {[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            {st?.isReassignRequired ? (
+                              <div className="space-y-0.5">
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#fdecec] border border-[#f4c6c8] text-[#b81d24] text-[10px] font-extrabold">
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>
+                                    Réaffectation requise ({st.attemptsUsed}/
+                                    {quizSettings.maxAttempts} échecs)
+                                  </span>
+                                </span>
+                                <div className="text-[10px] text-[#7c2328] tabular-nums">
+                                  Déjà affecté · Dernier score : {st.lastScore ?? 0}%
+                                  {st.reassignmentCount > 0
+                                    ? ` · Réaffecté ${st.reassignmentCount}×`
+                                    : ''}
+                                </div>
+                              </div>
+                            ) : st?.isReassignedBefore ? (
+                              <div className="space-y-0.5">
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#fff4e3] border border-[#f2d0a7] text-[#9b5b10] text-[10px] font-bold">
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>Réaffectation · Cycle #{st.reassignmentCount + 1}</span>
+                                </span>
+                                <div className="text-[10px] text-[#71818a]">
+                                  Déjà affecté auparavant ({st.attemptsUsed}/{quizSettings.maxAttempts} essais)
+                                </div>
+                              </div>
+                            ) : st?.isPassed ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#e7f7ef] text-[#26845c] text-[10px] font-bold">
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>Déjà validé ({st.lastScore ?? 100}%)</span>
+                              </span>
+                            ) : st && st.attemptsUsed > 0 ? (
+                              <div className="space-y-0.5">
+                                <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#fff2e2] text-[#b45309] text-[10px] font-bold">
+                                  Échec {st.attemptsUsed}/{quizSettings.maxAttempts} ({st.lastScore ?? 0}%)
+                                </span>
+                                {st.alreadyAssigned && (
+                                  <div className="text-[10px] text-[#71818a]">Déjà affecté</div>
+                                )}
+                              </div>
+                            ) : st?.alreadyAssigned ? (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#eaf1ff] text-[#435eb3] text-[10px] font-bold">
+                                Déjà affecté
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-[#71818a]">Nouvelle affectation</span>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 tabular-nums">
                             {timer ? (
@@ -303,7 +511,7 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
               type="text"
               value={groupName}
               onChange={(e) => setGroupName(e.target.value)}
-              placeholder="Ex : Cohorte Manager T4 2026"
+              placeholder="Ex : Cohorte Manager T4 2026 ou Réaffectation Mai 2026"
               className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm focus:outline-none focus:border-[#00afa9]"
             />
           </div>
@@ -323,10 +531,15 @@ export const AffectationModal: React.FC<AffectationModalProps> = ({
             onClick={handleAssign}
             className="h-10 px-4 rounded-lg bg-[#00afa9] hover:bg-[#096475] text-white text-xs font-bold cursor-pointer"
           >
-            {submitting ? 'Affectation...' : 'Valider le groupe'}
+            {submitting
+              ? 'Enregistrement...'
+              : selectedReassignCount > 0
+              ? `Valider & réaffecter (${selectedIds.length})`
+              : 'Valider le groupe'}
           </button>
         </div>
       </div>
     </div>
   );
 };
+

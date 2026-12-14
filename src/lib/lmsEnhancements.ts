@@ -3,6 +3,7 @@ import type {
   Course,
   CourseEvaluation,
   CourseQuizSettings,
+  CourseReassignmentRecord,
   EnrollmentGroup,
   LearningPath,
   Profile,
@@ -18,7 +19,7 @@ const LEARNING_PATHS_KEY = 'connecteo_learning_paths_v1';
 
 export const DEFAULT_QUIZ_SETTINGS: CourseQuizSettings = {
   passingScore: 70,
-  maxAttempts: 0,
+  maxAttempts: 2,
   retryCooldownMinutes: 0,
   shuffleQuestions: false,
   shuffleOptions: false,
@@ -45,7 +46,7 @@ function writeStorage<T>(key: string, value: T): void {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Seuil de validation, tentatives max, délai d'attente & mélange quiz
+// 1. Seuil de validation, tentatives max (2 par défaut), délai & mélange quiz
 // ---------------------------------------------------------------------------
 
 export function normalizeQuizSettings(
@@ -56,7 +57,8 @@ export function normalizeQuizSettings(
   const cooldown = Number(raw?.retryCooldownMinutes);
   return {
     passingScore: Number.isFinite(passing) ? Math.max(0, Math.min(100, Math.round(passing))) : 70,
-    maxAttempts: Number.isFinite(maxAtt) ? Math.max(0, Math.min(20, Math.round(maxAtt))) : 0,
+    maxAttempts:
+      Number.isFinite(maxAtt) && maxAtt > 0 ? Math.min(20, Math.round(maxAtt)) : 2,
     retryCooldownMinutes: Number.isFinite(cooldown)
       ? Math.max(0, Math.min(1440, Math.round(cooldown)))
       : 0,
@@ -93,14 +95,42 @@ export interface QuizAttemptState {
   passed: boolean;
 }
 
+export function clearLocalQuizAttempt(username: string, courseId: number): void {
+  if (!username) return;
+  const map = readStorage<Record<string, QuizAttemptState>>(QUIZ_ATTEMPTS_KEY, {});
+  const key = `${username.toLowerCase()}__${courseId}`;
+  if (key in map) {
+    delete map[key];
+    writeStorage(QUIZ_ATTEMPTS_KEY, map);
+  }
+}
+
 export function getQuizAttemptState(
   username: string,
   courseId: number,
-  remoteProgress?: ProgressRecord | null
+  remoteProgress?: ProgressRecord | null,
+  reassignment?: CourseReassignmentRecord | null
 ): QuizAttemptState {
   const map = readStorage<Record<string, QuizAttemptState>>(QUIZ_ATTEMPTS_KEY, {});
   const key = `${username.toLowerCase()}__${courseId}`;
-  const local = map[key];
+  let local: QuizAttemptState | undefined = map[key];
+
+  // Si le formateur a réaffecté ce cours après un double échec, ignorer les essais locaux antérieurs à la réaffectation
+  if (reassignment?.status === 'reassigned' && reassignment.reassignedAt) {
+    const localOlderThanReassign =
+      local && (!local.lastAttemptAt || local.lastAttemptAt <= reassignment.reassignedAt);
+    const remoteCleared =
+      remoteProgress != null &&
+      (Number(remoteProgress.attempts_count) || 0) === 0 &&
+      !remoteProgress.completed &&
+      remoteProgress.passed !== true;
+    if (localOlderThanReassign || (local && remoteCleared)) {
+      delete map[key];
+      writeStorage(QUIZ_ATTEMPTS_KEY, map);
+      local = undefined;
+    }
+  }
+
   const remoteAttempts = Number(remoteProgress?.attempts_count) || 0;
   const attemptsUsed = Math.max(local?.attemptsUsed || 0, remoteAttempts);
   const lastAttemptAt =
@@ -115,7 +145,10 @@ export function getQuizAttemptState(
       : typeof remoteProgress?.score === 'number'
       ? remoteProgress.score
       : local?.bestScore ?? null;
-  const passed = Boolean(remoteProgress?.completed || remoteProgress?.passed || local?.passed);
+  const passed =
+    Boolean(remoteProgress?.completed && remoteProgress?.passed !== false) ||
+    Boolean(remoteProgress?.passed) ||
+    Boolean(local?.passed);
   return { attemptsUsed, lastAttemptAt, bestScore, passed };
 }
 
@@ -149,22 +182,21 @@ export function checkQuizRetryLock(
 ): {
   locked: boolean;
   reason: 'max_attempts' | 'cooldown' | null;
-  remainingAttempts: number | null;
+  remainingAttempts: number;
   cooldownRemainingSeconds: number;
 } {
+  const maxAtt = settings.maxAttempts > 0 ? settings.maxAttempts : 2;
+
   if (state.passed) {
     return {
       locked: false,
       reason: null,
-      remainingAttempts:
-        settings.maxAttempts > 0
-          ? Math.max(0, settings.maxAttempts - state.attemptsUsed)
-          : null,
+      remainingAttempts: Math.max(0, maxAtt - state.attemptsUsed),
       cooldownRemainingSeconds: 0,
     };
   }
 
-  if (settings.maxAttempts > 0 && state.attemptsUsed >= settings.maxAttempts) {
+  if (state.attemptsUsed >= maxAtt) {
     return {
       locked: true,
       reason: 'max_attempts',
@@ -181,10 +213,7 @@ export function checkQuizRetryLock(
         return {
           locked: true,
           reason: 'cooldown',
-          remainingAttempts:
-            settings.maxAttempts > 0
-              ? Math.max(0, settings.maxAttempts - state.attemptsUsed)
-              : null,
+          remainingAttempts: Math.max(0, maxAtt - state.attemptsUsed),
           cooldownRemainingSeconds: Math.ceil((unlockAt - nowMs) / 1000),
         };
       }
@@ -194,10 +223,7 @@ export function checkQuizRetryLock(
   return {
     locked: false,
     reason: null,
-    remainingAttempts:
-      settings.maxAttempts > 0
-        ? Math.max(0, settings.maxAttempts - state.attemptsUsed)
-        : null,
+    remainingAttempts: Math.max(0, maxAtt - state.attemptsUsed),
     cooldownRemainingSeconds: 0,
   };
 }

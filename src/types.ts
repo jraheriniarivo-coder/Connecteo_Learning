@@ -46,7 +46,7 @@ export interface CourseNotificationSettings {
 
 export interface CourseQuizSettings {
   passingScore: number; // 0..100 (défaut 70%)
-  maxAttempts: number; // 0 = illimité, sinon 1..10
+  maxAttempts: number; // défaut 2 tentatives avant réaffectation formateur
   retryCooldownMinutes: number; // 0 = immédiat, sinon minutes d'attente
   shuffleQuestions: boolean;
   shuffleOptions: boolean;
@@ -211,3 +211,25 @@ export interface LearningPath {
   created_by?: string;
   created_at?: string;
 }
+
+export interface CourseReassignmentRecord {
+  key: string; // `${userId}__${courseId}`
+  userId: string;
+  username?: string;
+  learnerName: string;
+  learnerEmail?: string | null;
+  learnerBu?: string | null;
+  courseId: number;
+  courseTitle: string;
+  attemptsFailed: number;
+  maxAttempts: number;
+  lastScore: number | null;
+  passingScore: number;
+  status: 'reassignment_required' | 'reassigned';
+  reassignmentCount: number;
+  totalFailedCycles: number;
+  trainerNotifiedAt: string;
+  reassignedAt?: string | null;
+  reassignedBy?: string | null;
+}
+

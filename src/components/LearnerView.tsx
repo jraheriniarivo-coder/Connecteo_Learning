@@ -25,7 +25,14 @@ import {
   KeyRound,
   Layers,
 } from 'lucide-react';
-import type { Course, LearningPath, Profile, ProgressRecord, UserSession } from '../types';
+import type {
+  Course,
+  CourseReassignmentRecord,
+  LearningPath,
+  Profile,
+  ProgressRecord,
+  UserSession,
+} from '../types';
 import {
   downloadAttendanceSheetPdf,
   downloadCourseCertificatePdf,
@@ -45,7 +52,12 @@ import {
 import { formatDurationSeconds } from '../lib/platformTimeTracker';
 import { getAvailableThemes } from '../lib/customThemes';
 import { normalizeCourseNotificationSettings, resolveManagerLabel } from '../lib/managerWorkflow';
-import { computeLearningPathProgress } from '../lib/lmsEnhancements';
+import {
+  computeLearningPathProgress,
+  getQuizAttemptState,
+  normalizeQuizSettings,
+} from '../lib/lmsEnhancements';
+import { findMatchingReassignmentRecord } from '../lib/supabase';
 
 export type LearnerTab = 'dashboard' | 'catalogue' | 'mes-formations';
 
@@ -59,6 +71,7 @@ interface LearnerViewProps {
   userEnrollments: number[];
   userPendingRequests: number[];
   learnerProgress: ProgressRecord[];
+  reassignments?: CourseReassignmentRecord[];
   platformTimeSeconds?: number;
   todayTimeSeconds?: number;
   onNavigateTab: (tab: LearnerTab) => void;
@@ -91,6 +104,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
   userEnrollments,
   userPendingRequests,
   learnerProgress,
+  reassignments = [],
   platformTimeSeconds = 0,
   todayTimeSeconds = 0,
   onNavigateTab,
@@ -225,6 +239,41 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     [user.username, publishedCourses, learnerProgress, userEnrollments]
   );
 
+  const selfProfile = useMemo(
+    () =>
+      profiles.find(
+        (p) => (p.username || '').toLowerCase() === user.username.toLowerCase()
+      ) || null,
+    [profiles, user.username]
+  );
+
+  const getCourseOutcome = (course: Course) => {
+    const rec = learnerProgress.find((p) => p.course_id === course.id) || null;
+    const reassignRec = findMatchingReassignmentRecord(reassignments, course.id, [
+      selfProfile?.id,
+      user.username,
+    ]);
+    const settings = normalizeQuizSettings(course.quiz_settings);
+    const att = getQuizAttemptState(user.username, course.id, rec, reassignRec);
+    const isPassed =
+      Boolean(rec?.completed && rec?.passed !== false) ||
+      (course.progress === 100 && rec?.passed !== false);
+    const isLockedDoubleFail = !isPassed && att.attemptsUsed >= settings.maxAttempts;
+    const isRetryableFail =
+      !isPassed && att.attemptsUsed > 0 && att.attemptsUsed < settings.maxAttempts;
+    const isReassigned = !isPassed && reassignRec?.status === 'reassigned';
+    return {
+      rec,
+      reassignRec,
+      settings,
+      att,
+      isPassed,
+      isLockedDoubleFail,
+      isRetryableFail,
+      isReassigned,
+    };
+  };
+
   // Parcours + résultats aux quiz par cours pour affichage sur le tableau de bord
   const courseQuizOverview = useMemo(() => {
     const map = new Map<number, Course>();
@@ -236,22 +285,22 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
       }
     });
     return Array.from(map.values()).map((c) => {
-      const rec = learnerProgress.find((p) => p.course_id === c.id);
-      const completed = c.progress === 100 || Boolean(rec?.completed);
+      const outcome = getCourseOutcome(c);
       const score =
-        typeof rec?.score === 'number'
-          ? rec.score
+        typeof outcome.rec?.score === 'number'
+          ? outcome.rec.score
           : typeof c.score === 'number'
           ? c.score
           : null;
       return {
         course: c,
-        completed,
+        completed: outcome.isPassed,
         score,
-        completedAt: rec?.completed_at || null,
+        completedAt: outcome.rec?.completed_at || null,
+        ...outcome,
       };
     });
-  }, [myCourses, learnerProgress, publishedCourses]);
+  }, [myCourses, learnerProgress, publishedCourses, reassignments, selfProfile?.id, user.username]);
 
   const availableThemesList = useMemo(
     () => getAvailableThemes(publishedCourses),
@@ -270,14 +319,6 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     );
     return label || '';
   }, [user.manager_id, user.manager_username, profiles]);
-
-  const selfProfile = useMemo(
-    () =>
-      profiles.find(
-        (p) => (p.username || '').toLowerCase() === user.username.toLowerCase()
-      ) || null,
-    [profiles, user.username]
-  );
 
   const visibleCursusSummaries = useMemo(() => {
     const companyLower = (externalAccess.companyName || '').trim().toLowerCase();
@@ -329,7 +370,16 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     }
 
     myCourses.forEach((c) => {
-      if (c.progress === 100 || !c.deadline) return;
+      const outcome = getCourseOutcome(c);
+      if (outcome.isLockedDoubleFail) {
+        list.push({
+          id: `locked_${c.id}`,
+          severity: 'expired',
+          text: `Cours non validé : « ${c.title} » (${outcome.att.attemptsUsed}/${outcome.settings.maxAttempts} tentatives échouées). Demandez à votre formateur de vous le réaffecter.`,
+        });
+        return;
+      }
+      if (outcome.isPassed || !c.deadline) return;
       const dlMs = new Date(`${c.deadline.slice(0, 10)}T00:00:00Z`).getTime();
       if (Number.isNaN(dlMs)) return;
       const days = Math.round((dlMs - todayMs) / 86400000);
@@ -349,7 +399,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
     });
 
     return list;
-  }, [externalAccess, myCourses]);
+  }, [externalAccess, myCourses, learnerProgress, reassignments, selfProfile?.id, user.username]);
 
   const handleDownloadAttendance = async () => {
     const rows: AttendanceRowItem[] = myCourses.map((c) => {
@@ -1017,7 +1067,8 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {myCourses.slice(0, 3).map((course, idx) => {
-                  const pct = course.progress || 0;
+                  const outcome = getCourseOutcome(course);
+                  const pct = outcome.isPassed ? 100 : course.progress || 0;
                   const artClass = COURSE_ART_STYLES[idx % COURSE_ART_STYLES.length];
                   return (
                     <article
@@ -1028,7 +1079,11 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         className={`course-art-header h-24 px-4 flex items-center justify-center ${artClass}`}
                       >
                         <span className="absolute top-2.5 left-2.5 px-2 py-1 rounded bg-white/85 text-[10px] font-bold text-[#172b36] z-10">
-                          {course.visibility_mode === 'mandatory' ? 'Obligatoire' : course.theme}
+                          {outcome.isReassigned
+                            ? `Réaffectation #${(outcome.reassignRec?.reassignmentCount || 1) + 1}`
+                            : course.visibility_mode === 'mandatory'
+                            ? 'Obligatoire'
+                            : course.theme}
                         </span>
                         <span className="relative z-10 font-display text-2xl font-extrabold tracking-tight">
                           Niv. {course.niveau}
@@ -1049,13 +1104,23 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         <div>
                           <div className="flex items-center justify-between text-[11px] text-[#71818a] mb-1.5 tabular-nums">
                             <span>
-                              {pct === 100
-                                ? course.score != null
-                                  ? `Terminé · Quiz ${course.score}%`
+                              {outcome.isLockedDoubleFail ? (
+                                <span className="text-[#c0392b] font-bold">
+                                  Non validé ({outcome.att.attemptsUsed}/{outcome.settings.maxAttempts})
+                                </span>
+                              ) : outcome.isRetryableFail ? (
+                                <span className="text-[#b45309] font-bold">
+                                  Échoué ({outcome.att.attemptsUsed}/{outcome.settings.maxAttempts}) · 1 essai
+                                </span>
+                              ) : outcome.isPassed ? (
+                                course.score != null
+                                  ? `Réussi · Quiz ${course.score}%`
                                   : 'Terminé'
-                                : pct > 0
-                                ? 'En cours'
-                                : 'À démarrer'}
+                              ) : pct > 0 ? (
+                                'En cours'
+                              ) : (
+                                'À démarrer'
+                              )}
                             </span>
                             <strong className="text-[#172b36]">
                               {course.score != null ? `${course.score}%` : `${pct}%`}
@@ -1063,26 +1128,40 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           </div>
                           <div className="h-1.5 rounded-full bg-[#edf2f3] overflow-hidden">
                             <div
-                              className="h-full bg-[#00afa9] rounded-full transition-all"
-                              style={{ width: `${pct}%` }}
+                              className={`h-full rounded-full transition-all ${
+                                outcome.isLockedDoubleFail
+                                  ? 'bg-[#c0392b]'
+                                  : outcome.isRetryableFail
+                                  ? 'bg-[#d97706]'
+                                  : 'bg-[#00afa9]'
+                              }`}
+                              style={{ width: `${outcome.isLockedDoubleFail ? 100 : pct}%` }}
                             />
                           </div>
 
-                          <button
-                            type="button"
-                            disabled={!externalAccess.isAccessible}
-                            onClick={() => launchCourseIfAccessible(course)}
-                            className="mt-3 w-full h-8 rounded-md border border-[#dfe9e9] bg-white hover:bg-[#effaf8] disabled:opacity-50 disabled:cursor-not-allowed text-[#087f7a] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                          >
-                            <span>
-                              {pct === 100
-                                ? 'Revoir le cours'
-                                : pct > 0
-                                ? 'Continuer'
-                                : 'Commencer'}
-                            </span>
-                            <ArrowRight className="w-3 h-3" />
-                          </button>
+                          {outcome.isLockedDoubleFail ? (
+                            <div className="mt-3 p-2 rounded-md bg-[#fdf2f2] border border-[#f2c6c8] text-[10px] font-bold text-[#b81d24] text-center">
+                              Cours non validé — demandez à votre formateur de le réaffecter
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!externalAccess.isAccessible}
+                              onClick={() => launchCourseIfAccessible(course)}
+                              className="mt-3 w-full h-8 rounded-md border border-[#dfe9e9] bg-white hover:bg-[#effaf8] disabled:opacity-50 disabled:cursor-not-allowed text-[#087f7a] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                            >
+                              <span>
+                                {outcome.isPassed
+                                  ? 'Revoir le cours'
+                                  : outcome.isRetryableFail
+                                  ? 'Repasser le cours'
+                                  : pct > 0
+                                  ? 'Continuer'
+                                  : 'Commencer'}
+                              </span>
+                              <ArrowRight className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </article>
@@ -1120,77 +1199,95 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
               </p>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {courseQuizOverview.map(({ course, completed, score }) => {
-                  const quizPct = score !== null ? score : completed ? 100 : 0;
-                  const barColor =
-                    score === null
-                      ? 'bg-[#d5e0e2]'
-                      : score >= 80
-                      ? 'bg-[#00afa9]'
-                      : score >= 60
-                      ? 'bg-[#ffa900]'
-                      : 'bg-[#e67e22]';
+                {courseQuizOverview.map(
+                  ({ course, completed, score, isLockedDoubleFail, isRetryableFail, att, settings }) => {
+                    const quizPct = score !== null ? score : completed ? 100 : 0;
+                    const barColor =
+                      isLockedDoubleFail
+                        ? 'bg-[#c0392b]'
+                        : score === null
+                        ? 'bg-[#d5e0e2]'
+                        : completed
+                        ? 'bg-[#00afa9]'
+                        : 'bg-[#ffa900]';
 
-                  return (
-                    <div
-                      key={course.id}
-                      className="p-3.5 rounded-xl border border-[#e5ecee] bg-[#fbfdfd] flex flex-col gap-2.5"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-[#172b36] truncate">
-                            {course.title}
-                          </p>
-                          <p className="text-[11px] text-[#71818a] mt-0.5">
-                            {course.theme} · {course.duree}
-                          </p>
-                        </div>
-                        <span
-                          className={`px-2 py-0.5 rounded-[5px] text-[10px] font-bold shrink-0 tabular-nums ${
-                            score !== null
-                              ? score >= 80
-                                ? 'bg-[#e7f7ef] text-[#26845c]'
-                                : 'bg-[#fff2e4] text-[#bc7545]'
-                              : completed
-                              ? 'bg-[#e8f8f6] text-[#087c78]'
-                              : 'bg-[#eef3f4] text-[#64767e]'
-                          }`}
-                        >
-                          {score !== null
-                            ? `Quiz : ${score}%`
-                            : completed
-                            ? 'Validé (100%)'
-                            : 'Quiz à passer'}
-                        </span>
-                      </div>
-
-                      <div className="space-y-1">
-                        <div className="h-2 rounded-full bg-[#edf2f3] overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all ${barColor}`}
-                            style={{ width: `${quizPct}%` }}
-                          />
-                        </div>
-                        <div className="flex items-center justify-between text-[11px] text-[#71818a]">
-                          <span className="inline-flex items-center gap-1">
-                            {completed && (
-                              <CheckCircle2 className="w-3 h-3 text-[#26845c]" />
-                            )}
-                            {completed ? 'Module terminé' : 'En attente de validation'}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={!externalAccess.isAccessible}
-                            onClick={() => launchCourseIfAccessible(course)}
-                            className="font-bold text-[#087c78] hover:underline disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    return (
+                      <div
+                        key={course.id}
+                        className="p-3.5 rounded-xl border border-[#e5ecee] bg-[#fbfdfd] flex flex-col gap-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[#172b36] truncate">
+                              {course.title}
+                            </p>
+                            <p className="text-[11px] text-[#71818a] mt-0.5">
+                              {course.theme} · {course.duree}
+                            </p>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-[5px] text-[10px] font-bold shrink-0 tabular-nums ${
+                              isLockedDoubleFail
+                                ? 'bg-[#fdecec] text-[#b81d24]'
+                                : score !== null
+                                ? completed
+                                  ? 'bg-[#e7f7ef] text-[#26845c]'
+                                  : 'bg-[#fff2e4] text-[#bc7545]'
+                                : completed
+                                ? 'bg-[#e8f8f6] text-[#087c78]'
+                                : 'bg-[#eef3f4] text-[#64767e]'
+                            }`}
                           >
-                            {completed ? 'Revoir' : 'Passer le quiz →'}
-                          </button>
+                            {isLockedDoubleFail
+                              ? `Non validé (${score ?? 0}% · ${att.attemptsUsed}/${settings.maxAttempts})`
+                              : score !== null
+                              ? `Quiz : ${score}%`
+                              : completed
+                              ? 'Validé (100%)'
+                              : 'Quiz à passer'}
+                          </span>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="h-2 rounded-full bg-[#edf2f3] overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${barColor}`}
+                              style={{ width: `${quizPct}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-[#71818a]">
+                            <span className="inline-flex items-center gap-1">
+                              {completed && (
+                                <CheckCircle2 className="w-3 h-3 text-[#26845c]" />
+                              )}
+                              {isLockedDoubleFail
+                                ? 'Réaffectation formateur requise'
+                                : isRetryableFail
+                                ? `Échoué (${att.attemptsUsed}/${settings.maxAttempts}) · 1 essai restant`
+                                : completed
+                                ? 'Module terminé (Réussi)'
+                                : 'En attente de validation'}
+                            </span>
+                            {!isLockedDoubleFail && (
+                              <button
+                                type="button"
+                                disabled={!externalAccess.isAccessible}
+                                onClick={() => launchCourseIfAccessible(course)}
+                                className="font-bold text-[#087c78] hover:underline disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                              >
+                                {completed
+                                  ? 'Revoir'
+                                  : isRetryableFail
+                                  ? 'Repasser le cours →'
+                                  : 'Passer le quiz →'}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  }
+                )}
               </div>
             )}
           </section>
@@ -1293,6 +1390,10 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                   ) : (
                     learnerProgress.map((rec, idx) => {
                       const course = courses.find((c) => c.id === rec.course_id);
+                      const isPassed = Boolean(rec.completed && rec.passed !== false);
+                      const settings = normalizeQuizSettings(course?.quiz_settings);
+                      const attempts = Number(rec.attempts_count) || 0;
+                      const isDoubleFailed = !isPassed && attempts >= settings.maxAttempts;
                       return (
                         <tr
                           key={`${rec.course_id}-${idx}`}
@@ -1307,12 +1408,22 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           <td className="py-3 px-4">
                             <span
                               className={`inline-block px-2 py-0.5 rounded-[5px] text-[10px] font-bold ${
-                                rec.completed
+                                isPassed
                                   ? 'bg-[#e7f7ef] text-[#26845c]'
+                                  : isDoubleFailed
+                                  ? 'bg-[#fdecec] text-[#b81d24]'
+                                  : attempts > 0
+                                  ? 'bg-[#fff2e4] text-[#b45309]'
                                   : 'bg-[#eaf1ff] text-[#5576bd]'
                               }`}
                             >
-                              {rec.completed ? 'Validée' : 'En cours'}
+                              {isPassed
+                                ? 'Validée (Réussi)'
+                                : isDoubleFailed
+                                ? `Non validé (${attempts}/${settings.maxAttempts} · Réaffectation)`
+                                : attempts > 0
+                                ? `Échoué (${attempts}/${settings.maxAttempts})`
+                                : 'En cours'}
                             </span>
                           </td>
                           <td className="py-3 px-4 text-right font-mono-tabular font-semibold text-[#172b36]">
@@ -1324,7 +1435,7 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                               : '—'}
                           </td>
                           <td className="py-3 px-4 text-right">
-                            {rec.completed && course ? (
+                            {isPassed && course ? (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1334,6 +1445,8 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                                     theme: course.theme,
                                     courseId: course.id,
                                     score: rec.score ?? 100,
+                                    passingScore: course.quiz_settings?.passingScore ?? 70,
+                                    timeSpentSeconds: rec.time_spent_seconds ?? undefined,
                                     completedAt: rec.completed_at || undefined,
                                     duree: course.duree,
                                     companyName: externalAccess.companyName,
@@ -1478,6 +1591,18 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                     const mode = selectedCourse.visibility_mode || 'assigned_only';
                     const isAssigned = userEnrollments.includes(selectedCourse.id);
                     const isPending = userPendingRequests.includes(selectedCourse.id);
+                    const selOutcome = getCourseOutcome(selectedCourse);
+
+                    if (selOutcome.isLockedDoubleFail) {
+                      return (
+                        <div className="w-full p-3.5 rounded-xl bg-[#fdf2f2] border border-[#f2c6c8] text-xs font-bold text-[#b81d24] flex items-center gap-2">
+                          <Lock className="w-4 h-4 shrink-0" />
+                          <span>
+                            Cours non validé ({selOutcome.att.attemptsUsed}/{selOutcome.settings.maxAttempts} tentatives échouées). Demandez à votre formateur de vous le réaffecter.
+                          </span>
+                        </div>
+                      );
+                    }
 
                     if (mode === 'unlock_by_progression') {
                       const prereq = publishedCourses.find(
@@ -1493,7 +1618,13 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                             className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-4 h-4" />
-                            <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
+                            <span>
+                              {selOutcome.isPassed
+                                ? 'Revoir le cours'
+                                : selOutcome.isRetryableFail
+                                ? 'Repasser le cours'
+                                : 'Commencer'}
+                            </span>
                           </button>
                         );
                       }
@@ -1521,7 +1652,13 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                             className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-4 h-4" />
-                            <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
+                            <span>
+                              {selOutcome.isPassed
+                                ? 'Revoir le cours'
+                                : selOutcome.isRetryableFail
+                                ? 'Repasser le cours'
+                                : 'Commencer'}
+                            </span>
                           </button>
                         );
                       }
@@ -1565,7 +1702,13 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                           className="h-10 px-5 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                         >
                           <Play className="w-4 h-4" />
-                          <span>{selectedCourse.progress === 100 ? 'Revoir le cours' : 'Commencer'}</span>
+                          <span>
+                            {selOutcome.isPassed
+                              ? 'Revoir le cours'
+                              : selOutcome.isRetryableFail
+                              ? 'Repasser le cours'
+                              : 'Commencer'}
+                          </span>
                         </button>
                       );
                     }
@@ -1581,22 +1724,28 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                     );
                   })()}
 
-                  {selectedCourse.progress === 100 && (
+                  {getCourseOutcome(selectedCourse).isPassed && (
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        const rec = learnerProgress.find(
+                          (p) => p.course_id === selectedCourse.id
+                        );
                         void downloadCourseCertificatePdf({
                           learnerName: user.name,
                           courseTitle: selectedCourse.title,
                           theme: selectedCourse.theme,
                           courseId: selectedCourse.id,
                           score: selectedCourse.score ?? 100,
+                          passingScore: selectedCourse.quiz_settings?.passingScore ?? 70,
+                          timeSpentSeconds: rec?.time_spent_seconds ?? undefined,
+                          completedAt: rec?.completed_at || undefined,
                           duree: selectedCourse.duree,
                           companyName: externalAccess.companyName,
                           bu: selfProfile?.bu,
                           matricule: selfProfile?.matricule,
-                        })
-                      }
+                        });
+                      }}
                       className="h-10 px-4 rounded-lg border border-[#e5ecee] bg-[#e8f8f6] hover:bg-[#d7f1ee] text-[#087c78] text-sm font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap"
                     >
                       <Award className="w-4 h-4" />
@@ -1727,9 +1876,10 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {filteredMyCourses.map((course, idx) => {
-                const pct = course.progress || 0;
+                const outcome = getCourseOutcome(course);
+                const pct = outcome.isPassed ? 100 : course.progress || 0;
                 const deadline = course.deadline ? new Date(course.deadline) : null;
-                const isLate = deadline && deadline < new Date() && pct < 100;
+                const isLate = deadline && deadline < new Date() && !outcome.isPassed;
                 const isMandatory = course.visibility_mode === 'mandatory';
                 const artClass = COURSE_ART_STYLES[idx % COURSE_ART_STYLES.length];
 
@@ -1742,7 +1892,11 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                       className={`course-art-header h-24 px-4 flex items-center justify-center ${artClass}`}
                     >
                       <span className="absolute top-2.5 left-2.5 px-2 py-1 rounded bg-white/85 text-[10px] font-bold text-[#172b36] z-10">
-                        {isMandatory ? 'Obligatoire' : 'Affecté'}
+                        {outcome.isReassigned
+                          ? `Réaffectation #${(outcome.reassignRec?.reassignmentCount || 1) + 1}`
+                          : isMandatory
+                          ? 'Obligatoire'
+                          : 'Affecté'}
                       </span>
                       <span className="relative z-10 font-display text-xl font-extrabold tracking-tight">
                         {course.theme} · Niv. {course.niveau}
@@ -1772,8 +1926,12 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         <div className="flex items-center justify-between text-xs text-[#71818a] tabular-nums">
                           <span>{course.duree}</span>
                           <span className="font-bold text-[#172b36]">
-                            {pct}% terminé
-                            {course.score != null && pct === 100
+                            {outcome.isLockedDoubleFail
+                              ? `Non validé (${outcome.att.attemptsUsed}/${outcome.settings.maxAttempts})`
+                              : outcome.isRetryableFail
+                              ? `Échoué (${outcome.att.attemptsUsed}/${outcome.settings.maxAttempts}) · 1 essai restant`
+                              : `${pct}% terminé`}
+                            {course.score != null && outcome.isPassed
                               ? ` · Score ${course.score}%`
                               : ''}
                           </span>
@@ -1781,50 +1939,68 @@ export const LearnerView: React.FC<LearnerViewProps> = ({
                         <div className="h-1.5 bg-[#edf2f3] rounded-full overflow-hidden">
                           <div
                             className={`h-full rounded-full ${
-                              pct === 100 ? 'bg-[#00afa9]' : 'bg-[#ffa900]'
+                              outcome.isLockedDoubleFail
+                                ? 'bg-[#c0392b]'
+                                : outcome.isPassed
+                                ? 'bg-[#00afa9]'
+                                : 'bg-[#ffa900]'
                             }`}
-                            style={{ width: `${pct}%` }}
+                            style={{ width: `${outcome.isLockedDoubleFail ? 100 : pct}%` }}
                           />
                         </div>
                       </div>
 
-                      <div className="mt-2 flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={!externalAccess.isAccessible}
-                          onClick={() => launchCourseIfAccessible(course)}
-                          className="h-9 flex-1 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
-                        >
-                          {pct === 100
-                            ? 'Revoir'
-                            : pct > 0
-                            ? 'Continuer'
-                            : 'Commencer'}
-                        </button>
-                        {pct === 100 && (
+                      {outcome.isLockedDoubleFail ? (
+                        <div className="mt-2 p-2.5 rounded-lg bg-[#fdf2f2] border border-[#f2c6c8] text-[11px] font-bold text-[#b81d24]">
+                          Cours non validé (2/2 tentatives échouées). Demandez à votre formateur de vous le réaffecter.
+                        </div>
+                      ) : (
+                        <div className="mt-2 flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() =>
-                              void downloadCourseCertificatePdf({
-                                learnerName: user.name,
-                                courseTitle: course.title,
-                                theme: course.theme,
-                                courseId: course.id,
-                                score: course.score ?? 100,
-                                duree: course.duree,
-                                companyName: externalAccess.companyName,
-                                bu: selfProfile?.bu,
-                                matricule: selfProfile?.matricule,
-                              })
-                            }
-                            title="Télécharger le certificat officiel PDF avec logo Connecteo et QR Code"
-                            className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#087d7a] hover:text-white text-[#087c78] text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                            disabled={!externalAccess.isAccessible}
+                            onClick={() => launchCourseIfAccessible(course)}
+                            className="h-9 flex-1 rounded-lg bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
                           >
-                            <Award className="w-4 h-4" />
-                            <span>Certificat PDF</span>
+                            {outcome.isPassed
+                              ? 'Revoir'
+                              : outcome.isRetryableFail
+                              ? 'Repasser le cours'
+                              : pct > 0
+                              ? 'Continuer'
+                              : 'Commencer'}
                           </button>
-                        )}
-                      </div>
+                          {outcome.isPassed && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const rec = learnerProgress.find(
+                                  (p) => p.course_id === course.id
+                                );
+                                void downloadCourseCertificatePdf({
+                                  learnerName: user.name,
+                                  courseTitle: course.title,
+                                  theme: course.theme,
+                                  courseId: course.id,
+                                  score: course.score ?? 100,
+                                  passingScore: course.quiz_settings?.passingScore ?? 70,
+                                  timeSpentSeconds: rec?.time_spent_seconds ?? undefined,
+                                  completedAt: rec?.completed_at || undefined,
+                                  duree: course.duree,
+                                  companyName: externalAccess.companyName,
+                                  bu: selfProfile?.bu,
+                                  matricule: selfProfile?.matricule,
+                                });
+                              }}
+                              title="Télécharger le certificat officiel PDF avec logo Connecteo et QR Code"
+                              className="h-9 px-3 rounded-lg border border-[#d6ecea] bg-[#e8f8f6] hover:bg-[#087d7a] hover:text-white text-[#087c78] text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                            >
+                              <Award className="w-4 h-4" />
+                              <span>Certificat PDF</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 );

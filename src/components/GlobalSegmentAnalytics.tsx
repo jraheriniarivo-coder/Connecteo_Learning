@@ -188,7 +188,11 @@ export const GlobalSegmentAnalytics: React.FC<GlobalSegmentAnalyticsProps> = ({
           niveau: course?.niveau || 1,
           duree: course?.duree || '30 min',
           groupName: g.nom,
-          status: prog ? (prog.completed ? 'completed' : 'inprogress') : 'not_started',
+          status: prog
+            ? prog.completed && prog.passed !== false
+              ? 'completed'
+              : 'inprogress'
+            : 'not_started',
           score: prog?.score ?? null,
           completedAt: prog?.completed_at ?? null,
         });
@@ -225,7 +229,7 @@ export const GlobalSegmentAnalytics: React.FC<GlobalSegmentAnalyticsProps> = ({
         niveau: course?.niveau || 1,
         duree: course?.duree || '30 min',
         groupName: course?.visibility_mode === 'mandatory' ? 'Obligatoire' : 'Catalogue',
-        status: r.completed ? 'completed' : 'inprogress',
+        status: r.completed && r.passed !== false ? 'completed' : 'inprogress',
         score: r.score ?? null,
         completedAt: r.completed_at ?? null,
       });

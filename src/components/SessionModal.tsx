@@ -1,14 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import { X, ChevronRight, Download, ArrowLeft, UserMinus } from 'lucide-react';
-import type { Course, EnrollmentGroup, Profile, ProgressRecord } from '../types';
+import type {
+  Course,
+  CourseReassignmentRecord,
+  EnrollmentGroup,
+  Profile,
+  ProgressRecord,
+} from '../types';
 import { exportCourseGroupCsv } from '../lib/exportCsv';
-import { supabaseClient } from '../lib/supabase';
+import { findMatchingReassignmentRecord, supabaseClient } from '../lib/supabase';
+import { normalizeQuizSettings } from '../lib/lmsEnhancements';
 
 interface SessionModalProps {
   course: Course | null;
   groups: EnrollmentGroup[];
   profiles: Profile[];
   progressList: ProgressRecord[];
+  reassignments?: CourseReassignmentRecord[];
   onClose: () => void;
   onUpdated?: () => Promise<void>;
 }
@@ -18,6 +26,7 @@ export const SessionModal: React.FC<SessionModalProps> = ({
   groups,
   profiles,
   progressList,
+  reassignments = [],
   onClose,
   onUpdated,
 }) => {
@@ -33,6 +42,7 @@ export const SessionModal: React.FC<SessionModalProps> = ({
 
   if (!course) return null;
 
+  const quizSettings = normalizeQuizSettings(course.quiz_settings);
   const courseGroups = groups.filter((g) => g.coursId === course.id);
   const selectedGroup = selectedGroupName
     ? courseGroups.find((g) => g.nom === selectedGroupName) || null
@@ -160,11 +170,31 @@ export const SessionModal: React.FC<SessionModalProps> = ({
                             (r.user_id === p.user_id ||
                               (prof?.username && r.user_id === prof.username))
                         );
-                        const done = Boolean(prog?.completed);
+                        const reassignRec = findMatchingReassignmentRecord(
+                          reassignments,
+                          course.id,
+                          [p.user_id, prof?.id, prof?.username]
+                        );
+                        const done = Boolean(prog?.completed && prog?.passed !== false);
+                        const attemptsUsed = Math.max(
+                          Number(prog?.attempts_count) || 0,
+                          reassignRec?.status === 'reassignment_required'
+                            ? reassignRec.attemptsFailed
+                            : 0
+                        );
+                        const isLocked =
+                          !done &&
+                          (reassignRec?.status === 'reassignment_required' ||
+                            attemptsUsed >= quizSettings.maxAttempts);
                         return (
                           <tr key={`${p.user_id}-${idx}`} className="bg-white">
                             <td className="py-2.5 px-3.5 font-semibold text-[#172b36]">
-                              {prof?.full_name || p.nom || prof?.username || p.user_id}
+                              <div>{prof?.full_name || p.nom || prof?.username || p.user_id}</div>
+                              {reassignRec && reassignRec.reassignmentCount > 0 && !done && (
+                                <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-[#fff4e3] text-[#9b5b10] text-[10px] font-bold">
+                                  Réaffectation · Cycle #{reassignRec.reassignmentCount + 1}
+                                </span>
+                              )}
                             </td>
                             <td className="py-2.5 px-3.5 text-[#71818a]">
                               {[prof?.bu || p.bu, prof?.fonction || p.fonction]
@@ -176,10 +206,20 @@ export const SessionModal: React.FC<SessionModalProps> = ({
                                 className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold ${
                                   done
                                     ? 'bg-[#e7f7ef] text-[#26845c]'
+                                    : isLocked
+                                    ? 'bg-[#fdecec] text-[#b81d24]'
+                                    : attemptsUsed > 0
+                                    ? 'bg-[#fff2e2] text-[#b45309]'
                                     : 'bg-[#fff0e8] text-[#bc7545]'
                                 }`}
                               >
-                                {done ? 'Terminé' : 'Non commencé'}
+                                {done
+                                  ? 'Terminé'
+                                  : isLocked
+                                  ? `Non validé (${attemptsUsed}/${quizSettings.maxAttempts})`
+                                  : attemptsUsed > 0
+                                  ? `Échec ${attemptsUsed}/${quizSettings.maxAttempts}`
+                                  : 'Non commencé'}
                               </span>
                             </td>
                             <td className="py-2.5 px-3.5 text-right font-mono-tabular font-semibold text-[#172b36]">
@@ -229,6 +269,7 @@ export const SessionModal: React.FC<SessionModalProps> = ({
                     (r) =>
                       r.course_id === course.id &&
                       r.completed &&
+                      r.passed !== false &&
                       (r.user_id === part.user_id ||
                         (prof?.username && r.user_id === prof.username))
                   );

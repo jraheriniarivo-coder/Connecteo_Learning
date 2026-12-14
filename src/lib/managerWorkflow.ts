@@ -33,7 +33,13 @@ export interface NotificationDispatchLog {
   courseId: number;
   courseTitle: string;
   learnerName: string;
-  stage: 'manager_review' | 'trainer_review' | 'approved' | 'rejected';
+  stage:
+    | 'manager_review'
+    | 'trainer_review'
+    | 'approved'
+    | 'rejected'
+    | 'reassignment_required'
+    | 'reassigned';
   channels: string[];
   recipients: string[];
   webhookDelivered?: boolean;
@@ -547,3 +553,117 @@ export async function dispatchEnrollmentNotification(params: {
     webhookDelivered,
   };
 }
+
+export async function dispatchReassignmentRequiredNotification(params: {
+  course: Course;
+  learner: Partial<Profile>;
+  allProfiles: Profile[];
+  score: number;
+  attemptsUsed: number;
+  maxAttempts: number;
+  passingScore: number;
+}): Promise<{
+  channels: string[];
+  recipients: string[];
+  mailtoHref?: string;
+  webhookDelivered: boolean;
+}> {
+  const { course, learner, allProfiles, score, attemptsUsed, maxAttempts, passingScore } = params;
+  const settings = normalizeCourseNotificationSettings(course.notification_settings);
+  const learnerName = learner.full_name || learner.username || 'Apprenant';
+
+  const recipientSet = new Set<string>();
+  allProfiles
+    .filter((p) => {
+      const r = (p.role || '').toLowerCase();
+      return r === 'formateur' || r === 'admin';
+    })
+    .forEach((p) => {
+      if (p.email && p.email.includes('@')) {
+        recipientSet.add(p.email.trim());
+      }
+    });
+  parseEmailList(settings.extraEmails).forEach((em) => recipientSet.add(em));
+  const recipients = Array.from(recipientSet);
+
+  const channels: string[] = ['Plateforme'];
+  if (settings.notifyByEmail) channels.push('E-mail');
+  if (settings.notifyByWebhook && settings.webhookUrl) channels.push('Webhook');
+
+  const platformUrl =
+    typeof window !== 'undefined' ? window.location.origin : 'https://connecteo-learning';
+  const subject = `[Connecteo Learning] Réaffectation requise (${attemptsUsed}/${maxAttempts} échecs) · ${course.title}`;
+  const bodyLines = [
+    'Bonjour,',
+    '',
+    `Le participant suivant n'a pas atteint la note minimale (${passingScore}%) après ${attemptsUsed} tentative(s) sur ${maxAttempts} :`,
+    `- Apprenant : ${learnerName}${learner.bu ? ` (${learner.bu})` : ''}`,
+    `- Formation : ${course.title} (${course.theme})`,
+    `- Dernier score obtenu : ${score}% (seuil requis : ${passingScore}%)`,
+    `- Statut : Cours non validé — Réaffectation formateur requise`,
+    '',
+    `Accéder à la plateforme pour réaffecter ce cours : ${platformUrl}`,
+  ];
+
+  const outlookWebHref = settings.notifyByEmail
+    ? buildOutlook365ComposeHref({
+        recipients,
+        subject,
+        body: bodyLines.join('\n'),
+      })
+    : undefined;
+
+  let webhookDelivered = false;
+  if (settings.notifyByWebhook && settings.webhookUrl) {
+    try {
+      const res = await fetch(settings.webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: 'connecteo_course_reassignment_required',
+          stage: 'reassignment_required',
+          course: { id: course.id, title: course.title, theme: course.theme },
+          learner: {
+            name: learnerName,
+            username: learner.username || null,
+            email: learner.email || null,
+            bu: learner.bu || null,
+          },
+          score,
+          passingScore,
+          attemptsUsed,
+          maxAttempts,
+          recipients,
+          platformUrl,
+          timestamp: new Date().toISOString(),
+        }),
+      });
+      webhookDelivered = res.ok;
+    } catch {
+      webhookDelivered = false;
+    }
+  }
+
+  appendNotificationLog({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    requestId: null,
+    courseId: course.id,
+    courseTitle: course.title,
+    learnerName,
+    stage: 'reassignment_required',
+    channels,
+    recipients,
+    webhookDelivered,
+    outlookWebHref,
+    mailtoHref: outlookWebHref,
+    createdAt: new Date().toISOString(),
+  });
+
+  return {
+    channels,
+    recipients,
+    mailtoHref: outlookWebHref,
+    webhookDelivered,
+  };
+}
+

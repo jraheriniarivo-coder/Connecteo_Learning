@@ -12,6 +12,7 @@ import {
   Mail,
   Pencil,
   Plus,
+  RotateCcw,
   Star,
   Trash2,
   Users,
@@ -19,11 +20,15 @@ import {
 import type {
   Course,
   CourseEvaluation,
+  CourseReassignmentRecord,
   EnrollmentGroup,
   LearningPath,
   Profile,
   ProgressRecord,
 } from '../types';
+import {
+  buildOutlook365ComposeHref,
+} from '../lib/managerWorkflow';
 import {
   buildOutlook365ReminderHref,
   collectDeadlineAndExpiryAlerts,
@@ -53,21 +58,26 @@ export const DeadlineAlertsBanner: React.FC<{
   courses: Course[];
   groups: EnrollmentGroup[];
   progressList: ProgressRecord[];
+  reassignments?: CourseReassignmentRecord[];
   senderName: string;
   onInspectProfile: (profileId: string) => void;
+  onReassignCourse?: (rec: CourseReassignmentRecord) => Promise<void>;
   standalonePage?: boolean;
 }> = ({
   profiles,
   courses,
   groups,
   progressList,
+  reassignments = [],
   senderName,
   onInspectProfile,
+  onReassignCourse,
   standalonePage = false,
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [severityFilter, setSeverityFilter] = useState<'all' | 'expired' | 'urgent_3d' | 'warning_7d'>('all');
   const [search, setSearch] = useState('');
+  const [reassigningKey, setReassigningKey] = useState<string | null>(null);
 
   const alerts = useMemo(
     () =>
@@ -79,6 +89,31 @@ export const DeadlineAlertsBanner: React.FC<{
       }),
     [profiles, courses, groups, progressList]
   );
+
+  const pendingReassignments = useMemo(() => {
+    const allowedIds = new Set(
+      profiles.flatMap((p) =>
+        [p.id, p.username].filter((v): v is string => Boolean(v)).map((v) => v.toLowerCase())
+      )
+    );
+    const q = search.trim().toLowerCase();
+    return reassignments.filter((r) => {
+      if (r.status !== 'reassignment_required') return false;
+      const inScope =
+        allowedIds.has(String(r.userId || '').toLowerCase()) ||
+        (r.username && allowedIds.has(r.username.toLowerCase()));
+      if (!inScope) return false;
+      if (
+        q &&
+        !r.learnerName.toLowerCase().includes(q) &&
+        !r.courseTitle.toLowerCase().includes(q) &&
+        !(r.learnerBu || '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [reassignments, profiles, search]);
 
   const expiredCount = alerts.filter((a) => a.severity === 'expired').length;
   const urgentCount = alerts.filter((a) => a.severity === 'urgent_3d').length;
@@ -100,7 +135,7 @@ export const DeadlineAlertsBanner: React.FC<{
     });
   }, [alerts, severityFilter, search]);
 
-  if (!standalonePage && alerts.length === 0) return null;
+  if (!standalonePage && alerts.length === 0 && pendingReassignments.length === 0) return null;
 
   const visible = standalonePage || expanded ? filteredAlerts : filteredAlerts.slice(0, 4);
 
@@ -165,6 +200,114 @@ export const DeadlineAlertsBanner: React.FC<{
             placeholder="Filtrer par apprenant, société, cours..."
             className="h-9 px-3 rounded-lg border border-[#dce7e9] bg-[#f8fbfb] text-xs w-full sm:w-64 focus:outline-none focus:bg-white focus:border-[#00afa9]"
           />
+        </div>
+      )}
+
+      {pendingReassignments.length > 0 && (
+        <div className="rounded-xl border border-[#f4c6c8] bg-[#fff8f8] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-[#b81d24]">
+                Réaffectations requises — 2/2 tentatives échouées ({pendingReassignments.length})
+              </h4>
+              <p className="text-[11px] text-[#7c2328] mt-0.5">
+                Ces participants ont échoué deux fois au seuil minimal. Réaffectez le module pour leur ouvrir 2 nouvelles tentatives.
+              </p>
+            </div>
+          </div>
+
+          <div className="divide-y divide-[#f5d5d7]">
+            {pendingReassignments.map((rec) => {
+              const matchedProf = profiles.find(
+                (p) => p.id === rec.userId || (rec.username && p.username === rec.username)
+              );
+              const recipientEmail =
+                rec.learnerEmail ||
+                matchedProf?.email ||
+                (rec.username && rec.username.includes('@') ? rec.username : '');
+              const mailHref = buildOutlook365ComposeHref({
+                recipients: recipientEmail ? [recipientEmail] : [],
+                subject: `[Connecteo Learning] Réaffectation de votre cours : ${rec.courseTitle}`,
+                body: [
+                  `Bonjour ${rec.learnerName},`,
+                  '',
+                  `Votre cours "${rec.courseTitle}" est en attente de réaffectation suite à ${rec.attemptsFailed}/${rec.maxAttempts} tentatives sous le seuil requis (${rec.lastScore ?? 0}% < ${rec.passingScore}%).`,
+                  '',
+                  'Cordialement,',
+                  senderName,
+                ].join('\n'),
+              });
+              const isBusy = reassigningKey === rec.key;
+
+              return (
+                <div
+                  key={rec.key}
+                  className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {matchedProf ? (
+                        <button
+                          type="button"
+                          onClick={() => onInspectProfile(matchedProf.id)}
+                          className="font-bold text-[#172b36] hover:text-[#087c78] cursor-pointer"
+                        >
+                          {rec.learnerName}
+                        </button>
+                      ) : (
+                        <span className="font-bold text-[#172b36]">{rec.learnerName}</span>
+                      )}
+                      {rec.learnerBu && (
+                        <span className="text-[11px] text-[#71818a]">· {rec.learnerBu}</span>
+                      )}
+                      <span className="px-2 py-0.5 rounded border border-[#f4c6c8] bg-[#fdecec] text-[#b81d24] text-[10px] font-extrabold">
+                        Non validé ({rec.attemptsFailed}/{rec.maxAttempts})
+                      </span>
+                      {rec.reassignmentCount > 0 && (
+                        <span className="px-2 py-0.5 rounded border border-[#f2d0a7] bg-[#fff4e3] text-[#9b5b10] text-[10px] font-bold">
+                          Déjà réaffecté {rec.reassignmentCount}×
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#7c2328] truncate">
+                      {rec.courseTitle} · Dernier score : {rec.lastScore ?? 0}% (seuil :{' '}
+                      {rec.passingScore}%)
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {onReassignCourse && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          setReassigningKey(rec.key);
+                          try {
+                            await onReassignCourse(rec);
+                          } finally {
+                            setReassigningKey(null);
+                          }
+                        }}
+                        className="h-8 px-3 rounded-lg bg-[#00afa9] hover:bg-[#096475] disabled:opacity-50 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{isBusy ? 'Réaffectation...' : 'Réaffecter'}</span>
+                      </button>
+                    )}
+                    <a
+                      href={mailHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-8 px-2.5 rounded-lg border border-[#cde6e4] bg-white hover:bg-[#eef9f8] text-[#087c78] text-[11px] font-bold inline-flex items-center gap-1"
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      <span>Outlook 365</span>
+                    </a>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -832,7 +975,7 @@ export const ManagerTeamDashboardPanel: React.FC<{
       const pProg = progressList.filter(
         (r) => r.user_id === p.id || (p.username && r.user_id === p.username)
       );
-      const completedList = pProg.filter((r) => r.completed);
+      const completedList = pProg.filter((r) => r.completed && r.passed !== false);
       const assignedCourses = Array.from(assignedIds)
         .map((cid) => courses.find((c) => c.id === cid))
         .filter((c): c is Course => Boolean(c));
@@ -901,7 +1044,8 @@ export const ManagerTeamDashboardPanel: React.FC<{
           courseTitle: c.title,
           theme: c.theme,
           duree: c.duree,
-          statusLabel: pr?.completed ? 'Validé' : 'À terminer',
+          statusLabel:
+            pr?.completed && pr?.passed !== false ? 'Validé' : 'À terminer',
           score: typeof pr?.score === 'number' ? pr.score : null,
           completedAt: pr?.completed_at || null,
           timeSpentSeconds: pr?.time_spent_seconds || 0,

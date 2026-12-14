@@ -19,10 +19,12 @@ import {
   Lock,
   CalendarClock,
   Star,
+  RotateCcw,
 } from 'lucide-react';
 import type {
   Course,
   CourseEvaluation,
+  CourseReassignmentRecord,
   EnrollmentGroup,
   LearningPath,
   Profile,
@@ -87,6 +89,8 @@ import {
   LearningPathsPanel,
   ManagerTeamDashboardPanel,
 } from './AdminEnhancementsPanels';
+import { findMatchingReassignmentRecord } from '../lib/supabase';
+import { normalizeQuizSettings } from '../lib/lmsEnhancements';
 
 export type AdminTab = 'global' | 'alertes' | 'cours' | 'utilisateurs' | 'resultats' | 'extractions';
 
@@ -104,6 +108,18 @@ interface AdminDashboardProps {
   progressList: ProgressRecord[];
   learningPaths?: LearningPath[];
   evaluations?: CourseEvaluation[];
+  reassignments?: CourseReassignmentRecord[];
+  onReassignCourse?: (params: {
+    userId: string;
+    username?: string;
+    learnerName: string;
+    learnerEmail?: string | null;
+    learnerBu?: string | null;
+    courseId: number;
+    courseTitle: string;
+    passingScore?: number;
+    maxAttempts?: number;
+  }) => Promise<void>;
   onLearningPathsChanged?: (next: LearningPath[]) => void;
   onNavigateTab: (tab: AdminTab) => void;
   onAddCourse: () => void;
@@ -145,6 +161,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   progressList,
   learningPaths = [],
   evaluations = [],
+  reassignments = [],
+  onReassignCourse,
   onLearningPathsChanged,
   onNavigateTab,
   onAddCourse,
@@ -239,6 +257,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [filterResultBu, setFilterResultBu] = useState('');
   const [filterResultCategory, setFilterResultCategory] = useState('');
   const [filterResultSearch, setFilterResultSearch] = useState('');
+  const [reassigningResultKey, setReassigningResultKey] = useState<string | null>(null);
 
   // Pagination haute capacité (500+ apprenants, 50+ managers, 10+ formateurs)
   const TABLE_PAGE_SIZE = 25;
@@ -286,7 +305,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
 
   const totalCompleted = useMemo(
-    () => scopedProgressList.filter((p) => p.completed).length,
+    () => scopedProgressList.filter((p) => p.completed && p.passed !== false).length,
     [scopedProgressList]
   );
 
@@ -299,7 +318,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const globalAvgScore = useMemo(() => {
     const scored = scopedProgressList.filter(
-      (p) => p.completed && typeof p.score === 'number'
+      (p) => p.completed && p.passed !== false && typeof p.score === 'number'
     );
     if (scored.length === 0) return null;
     const sum = scored.reduce((acc, p) => acc + Number(p.score || 0), 0);
@@ -308,7 +327,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const validatedHours = useMemo(() => {
     const sum = scopedProgressList
-      .filter((p) => p.completed)
+      .filter((p) => p.completed && p.passed !== false)
       .reduce((acc, p) => {
         const course = courses.find((c) => c.id === p.course_id);
         return acc + parseDurationHours(course?.duree);
@@ -329,7 +348,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         .filter((g) => courseIds.has(g.coursId))
         .reduce((s, g) => s + g.participants.length, 0);
       const completed = scopedProgressList.filter(
-        (p) => courseIds.has(p.course_id) && p.completed
+        (p) => courseIds.has(p.course_id) && p.completed && p.passed !== false
       ).length;
       const masteryPct =
         targeted > 0
@@ -364,7 +383,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           .filter((g) => courseIds.has(g.coursId))
           .reduce((sum, g) => sum + g.participants.length, 0);
         const completed = scopedProgressList.filter(
-          (p) => courseIds.has(p.course_id) && p.completed
+          (p) => courseIds.has(p.course_id) && p.completed && p.passed !== false
         ).length;
         const rate =
           targeted > 0
@@ -384,18 +403,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         (p) => p.id === r.user_id || p.username === r.user_id
       );
       const course = courses.find((c) => c.id === r.course_id);
+      const isPassed = Boolean(r.completed && r.passed !== false);
+      const quizCfg = normalizeQuizSettings(course?.quiz_settings);
+      const maxAttempts = quizCfg.maxAttempts || 2;
+      const attemptsUsed =
+        Number(r.attempts_count) || (!isPassed && typeof r.score === 'number' ? 1 : 0);
+      const reassignRec = findMatchingReassignmentRecord(reassignments, r.course_id, [
+        r.user_id,
+        prof?.id,
+        prof?.username,
+      ]);
+      const isLocked =
+        !isPassed &&
+        (reassignRec?.status === 'reassignment_required' || attemptsUsed >= maxAttempts);
       const deadline = course?.deadline ? new Date(course.deadline) : null;
-      const isLate = !r.completed && deadline && deadline < new Date();
+      const isLate = !isPassed && deadline && deadline < new Date();
       return {
         key: `${r.user_id}-${r.course_id}-${idx}`,
         learnerName: prof?.full_name || prof?.username || r.user_id,
         courseTitle: course?.title || `Cours #${r.course_id}`,
-        progressPct: r.completed ? 100 : 50,
-        status: r.completed ? 'completed' : isLate ? 'late' : 'inprogress',
+        progressPct: isPassed ? 100 : 50,
+        status: isPassed
+          ? 'completed'
+          : isLocked
+          ? 'failed_locked'
+          : isLate
+          ? 'late'
+          : 'inprogress',
         score: r.score ?? null,
       };
     });
-  }, [scopedProgressList, scopedProfiles, courses]);
+  }, [scopedProgressList, scopedProfiles, courses, reassignments]);
 
   // Filtered Courses
   const uniqueThemes = useMemo(
@@ -531,6 +569,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             r.course_id === course.id &&
             (r.user_id === p.id || (p.username && r.user_id === p.username))
         );
+        const quizCfg = normalizeQuizSettings(course.quiz_settings);
+        const maxAttempts = quizCfg.maxAttempts || 2;
+        const isPassed = Boolean(prog?.completed && prog?.passed !== false);
+        const attemptsUsed =
+          Number(prog?.attempts_count) || (prog && !isPassed && typeof prog.score === 'number' ? 1 : 0);
+        const reassignRec = findMatchingReassignmentRecord(reassignments, course.id, [
+          p.id,
+          p.username,
+        ]);
+
         seenCourseIds.add(course.id);
         items.push({
           courseId: course.id,
@@ -540,9 +588,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           sourceLabel: 'Affecté',
           groupName: g.nom,
           period: g.dateDebut && g.dateFin ? `${g.dateDebut} → ${g.dateFin}` : '',
-          completed: Boolean(prog?.completed),
+          completed: isPassed,
           score: prog?.score ?? null,
-          completedAt: prog?.completed_at ?? null,
+          completedAt: isPassed ? prog?.completed_at ?? null : null,
+          attemptsUsed,
+          maxAttempts,
+          reassignmentStatus:
+            !isPassed && (reassignRec?.status === 'reassignment_required' || attemptsUsed >= maxAttempts)
+              ? 'reassignment_required'
+              : reassignRec?.status ?? null,
+          reassignmentCount: reassignRec?.reassignmentCount || 0,
         });
       });
 
@@ -554,6 +609,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               r.course_id === mc.id &&
               (r.user_id === p.id || (p.username && r.user_id === p.username))
           );
+          const quizCfg = normalizeQuizSettings(mc.quiz_settings);
+          const maxAttempts = quizCfg.maxAttempts || 2;
+          const isPassed = Boolean(prog?.completed && prog?.passed !== false);
+          const attemptsUsed =
+            Number(prog?.attempts_count) || (prog && !isPassed && typeof prog.score === 'number' ? 1 : 0);
+          const reassignRec = findMatchingReassignmentRecord(reassignments, mc.id, [
+            p.id,
+            p.username,
+          ]);
           items.push({
             courseId: mc.id,
             courseTitle: mc.title,
@@ -562,9 +626,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             sourceLabel: 'Obligatoire',
             groupName: '',
             period: mc.deadline ? `Échéance ${mc.deadline.slice(0, 10)}` : '',
-            completed: Boolean(prog?.completed),
+            completed: isPassed,
             score: prog?.score ?? null,
-            completedAt: prog?.completed_at ?? null,
+            completedAt: isPassed ? prog?.completed_at ?? null : null,
+            attemptsUsed,
+            maxAttempts,
+            reassignmentStatus:
+              !isPassed && (reassignRec?.status === 'reassignment_required' || attemptsUsed >= maxAttempts)
+                ? 'reassignment_required'
+                : reassignRec?.status ?? null,
+            reassignmentCount: reassignRec?.reassignmentCount || 0,
           });
         });
       }
@@ -573,7 +644,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     });
 
     return map;
-  }, [scopedProfiles, scopedGroups, courses, scopedProgressList]);
+  }, [scopedProfiles, scopedGroups, courses, scopedProgressList, reassignments]);
 
   const inspectedProfile = useMemo(
     () => scopedProfiles.find((p) => p.id === inspectedProfileId) || null,
@@ -592,6 +663,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     key: string;
     userId: string;
     profileId: string;
+    username?: string;
+    learnerEmail?: string | null;
     learnerName: string;
     matricule: string;
     bu: string;
@@ -602,11 +675,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     courseTitle: string;
     theme: string;
     groupName: string;
-    status: 'completed' | 'inprogress' | 'not_started';
+    status: 'completed' | 'inprogress' | 'not_started' | 'failed_locked';
     score: number | null;
     completedAt: string | null;
     platformSeconds: number;
     courseSeconds: number;
+    attemptsUsed: number;
+    maxAttempts: number;
+    passingScore: number;
+    reassignmentCount: number;
   }
 
   // Résultats consolidés : si un groupe ou "non commencé" est filtré, inclut tous les participants affectés
@@ -619,6 +696,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (filterResultCourseId && String(g.coursId) !== String(filterResultCourseId)) return;
         if (filterResultGroupName && g.nom !== filterResultGroupName) return;
         const course = courses.find((c) => c.id === g.coursId);
+        const quizCfg = normalizeQuizSettings(course?.quiz_settings);
+        const maxAttempts = quizCfg.maxAttempts || 2;
 
         g.participants.forEach((part, idx) => {
           const prof = scopedProfiles.find(
@@ -630,10 +709,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               (r.user_id === part.user_id ||
                 (prof?.username && r.user_id === prof.username))
           );
-          const status: ResultRow['status'] = prog
-            ? prog.completed
-              ? 'completed'
-              : 'inprogress'
+          const isDone = Boolean(prog?.completed && prog?.passed !== false);
+          const attemptsUsed =
+            Number(prog?.attempts_count) ||
+            (prog && !isDone && typeof prog.score === 'number' ? 1 : 0);
+          const reassignRec = findMatchingReassignmentRecord(reassignments, g.coursId, [
+            part.user_id,
+            prof?.id,
+            prof?.username,
+          ]);
+          const isLocked =
+            !isDone &&
+            (reassignRec?.status === 'reassignment_required' || attemptsUsed >= maxAttempts);
+          const status: ResultRow['status'] = isDone
+            ? 'completed'
+            : isLocked
+            ? 'failed_locked'
+            : prog
+            ? 'inprogress'
             : 'not_started';
           const ext = computeExternalAccessSummary(prof);
           const timeStats = prof
@@ -652,6 +745,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             key: `${g.id}-${g.nom}-${part.user_id}-${idx}`,
             userId: part.user_id,
             profileId: prof?.id || part.user_id,
+            username: prof?.username,
+            learnerEmail: prof?.email ?? null,
             learnerName: prof?.full_name || part.nom || prof?.username || part.user_id,
             matricule: prof?.matricule || part.matricule || '',
             bu: prof?.bu || part.bu || '',
@@ -664,9 +759,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             groupName: g.nom,
             status,
             score: prog?.score ?? null,
-            completedAt: prog?.completed_at ?? null,
+            completedAt: isDone ? prog?.completed_at ?? null : null,
             platformSeconds: timeStats.totalSeconds,
             courseSeconds: courseSec,
+            attemptsUsed,
+            maxAttempts,
+            passingScore: quizCfg.passingScore,
+            reassignmentCount: reassignRec?.reassignmentCount || 0,
           });
         });
       });
@@ -674,6 +773,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       scopedProgressList.forEach((r, idx) => {
         const prof = scopedProfiles.find((p) => p.id === r.user_id || p.username === r.user_id);
         const course = courses.find((c) => c.id === r.course_id);
+        const quizCfg = normalizeQuizSettings(course?.quiz_settings);
+        const maxAttempts = quizCfg.maxAttempts || 2;
+        const isDone = Boolean(r.completed && r.passed !== false);
+        const attemptsUsed =
+          Number(r.attempts_count) || (!isDone && typeof r.score === 'number' ? 1 : 0);
+        const reassignRec = findMatchingReassignmentRecord(reassignments, r.course_id, [
+          r.user_id,
+          prof?.id,
+          prof?.username,
+        ]);
+        const isLocked =
+          !isDone &&
+          (reassignRec?.status === 'reassignment_required' || attemptsUsed >= maxAttempts);
         const matchingGroups = scopedGroups
           .filter(
             (g) =>
@@ -703,6 +815,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           key: `${r.user_id}-${r.course_id}-${idx}`,
           userId: r.user_id,
           profileId: prof?.id || r.user_id,
+          username: prof?.username,
+          learnerEmail: prof?.email ?? null,
           learnerName: prof?.full_name || prof?.username || r.user_id,
           matricule: prof?.matricule || '',
           bu: prof?.bu || '',
@@ -713,11 +827,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           courseTitle: course?.title || `Cours #${r.course_id}`,
           theme: course?.theme || '',
           groupName: matchingGroups.join(', '),
-          status: r.completed ? 'completed' : 'inprogress',
+          status: isDone ? 'completed' : isLocked ? 'failed_locked' : 'inprogress',
           score: r.score ?? null,
-          completedAt: r.completed_at ?? null,
+          completedAt: isDone ? r.completed_at ?? null : null,
           platformSeconds: timeStats.totalSeconds,
           courseSeconds: courseSec,
+          attemptsUsed,
+          maxAttempts,
+          passingScore: quizCfg.passingScore,
+          reassignmentCount: reassignRec?.reassignmentCount || 0,
         });
       });
     }
@@ -745,6 +863,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     courses,
     scopedProfiles,
     scopedProgressList,
+    reassignments,
     filterResultCourseId,
     filterResultGroupName,
     filterResultStatus,
@@ -783,7 +902,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const pProg = scopedProgressList.filter(
           (r) => r.user_id === p.id || (p.username && r.user_id === p.username)
         );
-        const completedList = pProg.filter((r) => r.completed);
+        const completedList = pProg.filter((r) => r.completed && r.passed !== false);
         const scoredList = completedList.filter((r) => typeof r.score === 'number');
         const avgScore =
           scoredList.length > 0
@@ -889,6 +1008,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           timeStats.byCourseSeconds[g.coursId] || 0
         );
 
+        const isDone = Boolean(prog?.completed && prog?.passed !== false);
+        const quizCfg = normalizeQuizSettings(course?.quiz_settings);
+        const maxAttempts = quizCfg.maxAttempts || 2;
+        const attemptsUsed =
+          Number(prog?.attempts_count) ||
+          (prog && !isDone && typeof prog.score === 'number' ? 1 : 0);
+        const reassignRec = findMatchingReassignmentRecord(reassignments, g.coursId, [
+          part.user_id,
+          prof?.id,
+          prof?.username,
+        ]);
+        const isLocked =
+          !isDone &&
+          (reassignRec?.status === 'reassignment_required' || attemptsUsed >= maxAttempts);
+
         rows.push({
           learnerId: uid,
           learnerName: prof?.full_name || part.nom || prof?.username || part.user_id,
@@ -916,9 +1050,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           niveau: course?.niveau || 1,
           duree: course?.duree || '30 min',
           groupName: g.nom,
-          status: prog ? (prog.completed ? 'completed' : 'inprogress') : 'not_started',
+          status: isDone
+            ? 'completed'
+            : isLocked
+            ? 'failed_locked'
+            : prog
+            ? 'inprogress'
+            : 'not_started',
           score: prog?.score ?? null,
-          completedAt: prog?.completed_at ?? null,
+          completedAt: isDone ? prog?.completed_at ?? null : null,
           platformTimeFormatted: formatDurationSeconds(timeStats.totalSeconds),
           platformTimeMinutes: formatMinutesDecimal(timeStats.totalSeconds),
           courseTimeFormatted: courseSec > 0 ? formatDurationSeconds(courseSec) : '—',
@@ -935,6 +1075,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       );
       if (alreadyInGroups) return;
       const course = courses.find((c) => c.id === r.course_id);
+      const isDone = Boolean(r.completed && r.passed !== false);
+      const quizCfg = normalizeQuizSettings(course?.quiz_settings);
+      const maxAttempts = quizCfg.maxAttempts || 2;
+      const attemptsUsed =
+        Number(r.attempts_count) || (!isDone && typeof r.score === 'number' ? 1 : 0);
+      const reassignRec = findMatchingReassignmentRecord(reassignments, r.course_id, [
+        r.user_id,
+        prof?.id,
+        prof?.username,
+      ]);
+      const isLocked =
+        !isDone &&
+        (reassignRec?.status === 'reassignment_required' || attemptsUsed >= maxAttempts);
       const ext = computeExternalAccessSummary(prof);
       const timeStats = prof
         ? getLearnerTimeStats(prof, scopedProgressList)
@@ -974,9 +1127,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         niveau: course?.niveau || 1,
         duree: course?.duree || '30 min',
         groupName: course?.visibility_mode === 'mandatory' ? 'Obligatoire' : 'Catalogue',
-        status: r.completed ? 'completed' : 'inprogress',
+        status: isDone ? 'completed' : isLocked ? 'failed_locked' : 'inprogress',
         score: r.score ?? null,
-        completedAt: r.completed_at ?? null,
+        completedAt: isDone ? r.completed_at ?? null : null,
         platformTimeFormatted: formatDurationSeconds(timeStats.totalSeconds),
         platformTimeMinutes: formatMinutesDecimal(timeStats.totalSeconds),
         courseTimeFormatted: courseSec > 0 ? formatDurationSeconds(courseSec) : '—',
@@ -996,6 +1149,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     courses,
     scopedProfiles,
     scopedProgressList,
+    reassignments,
     extractCourseId,
     extractGroupName,
     extractBu,
@@ -1193,13 +1347,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       .filter((c): c is Course => Boolean(c))
       .map((c) => {
         const pr = pProg.find((r) => r.course_id === c.id);
+        const isPassed = Boolean(pr?.completed && pr?.passed !== false);
         return {
           courseTitle: c.title,
           theme: c.theme,
           duree: c.duree,
-          statusLabel: pr?.completed ? 'Validé' : 'À terminer',
+          statusLabel: isPassed ? 'Validé' : 'À terminer',
           score: typeof pr?.score === 'number' ? pr.score : null,
-          completedAt: pr?.completed_at || null,
+          completedAt: isPassed ? pr?.completed_at || null : null,
           timeSpentSeconds: pr?.time_spent_seconds || 0,
         };
       });
@@ -1269,6 +1424,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         r.groupName || '—',
         r.status === 'completed'
           ? 'Terminé'
+          : r.status === 'failed_locked'
+          ? 'Non validé (2/2 · Réaffectation)'
           : r.status === 'inprogress'
           ? 'En cours'
           : 'Non commencé',
@@ -1592,7 +1749,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     .filter((g) => g.coursId === c.id)
                     .reduce((s, g) => s + g.participants.length, 0);
                   const completed = scopedProgressList.filter(
-                    (p) => p.course_id === c.id && p.completed
+                    (p) => p.course_id === c.id && p.completed && p.passed !== false
                   ).length;
                   const pct =
                     targeted > 0
@@ -1727,7 +1884,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 style={{
                                   width: `${row.progressPct}%`,
                                   backgroundColor:
-                                    row.status === 'completed' ? '#29a779' : '#00afa9',
+                                    row.status === 'completed'
+                                      ? '#29a779'
+                                      : row.status === 'failed_locked'
+                                      ? '#c0392b'
+                                      : '#00afa9',
                                 }}
                               />
                             </div>
@@ -1744,6 +1905,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             className={`inline-block px-2 py-1 rounded-[5px] text-[10px] font-bold ${
                               row.status === 'completed'
                                 ? 'bg-[#e7f7ef] text-[#26845c]'
+                                : row.status === 'failed_locked'
+                                ? 'bg-[#fdf2f2] text-[#c0392b]'
                                 : row.status === 'late'
                                 ? 'bg-[#fff0e8] text-[#bc7545]'
                                 : 'bg-[#eaf1ff] text-[#5576bd]'
@@ -1751,6 +1914,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           >
                             {row.status === 'completed'
                               ? 'Terminé'
+                              : row.status === 'failed_locked'
+                              ? 'Non validé (2/2)'
                               : row.status === 'late'
                               ? 'En retard'
                               : 'En cours'}
@@ -1908,8 +2073,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             courses={courses}
             groups={scopedGroups}
             progressList={scopedProgressList}
+            reassignments={reassignments}
             senderName={userName}
             onInspectProfile={(id) => setInspectedProfileId(id)}
+            onReassignCourse={
+              !isManager && onReassignCourse
+                ? async (rec) => {
+                    await onReassignCourse({
+                      userId: rec.userId,
+                      username: rec.username,
+                      learnerName: rec.learnerName,
+                      learnerEmail: rec.learnerEmail,
+                      learnerBu: rec.learnerBu,
+                      courseId: rec.courseId,
+                      courseTitle: rec.courseTitle,
+                      passingScore: rec.passingScore,
+                      maxAttempts: rec.maxAttempts,
+                    });
+                  }
+                : undefined
+            }
           />
         </div>
       )}
@@ -2059,7 +2242,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     filteredCourses.map((course) => {
                       const sessionCount = groups.filter((g) => g.coursId === course.id).length;
                       const completedCount = progressList.filter(
-                        (p) => p.course_id === course.id && p.completed
+                        (p) => p.course_id === course.id && p.completed && p.passed !== false
                       ).length;
                       const hasHtml = Boolean(course.html_content);
                       const hasModules = Boolean(course.modules && course.modules.length > 0);
@@ -2596,10 +2779,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                             className={`font-bold shrink-0 ${
                                               item.completed
                                                 ? 'text-[#26845c]'
+                                                : item.reassignmentStatus === 'reassignment_required'
+                                                ? 'text-[#c0392b]'
                                                 : 'text-[#bc7545]'
                                             }`}
                                           >
-                                            {item.completed ? 'Terminé' : 'En attente'}
+                                            {item.completed
+                                              ? 'Terminé'
+                                              : item.reassignmentStatus === 'reassignment_required'
+                                              ? 'Non validé (2/2)'
+                                              : item.reassignmentCount && item.reassignmentCount > 0
+                                              ? `Réaffectation #${item.reassignmentCount}`
+                                              : 'En attente'}
                                           </span>
                                         </li>
                                       ))}
@@ -2871,7 +3062,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
                 >
                   <option value="">Tous les statuts</option>
-                  <option value="completed">Terminé</option>
+                  <option value="completed">Terminé (réussi)</option>
+                  <option value="failed_locked">Non validé (2/2 · Réaffectation requise)</option>
                   <option value="inprogress">En cours</option>
                   <option value="not_started">Non commencé</option>
                 </select>
@@ -3029,21 +3221,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {r.groupName || '—'}
                           </td>
                           <td className="py-3 px-4">
-                            <span
-                              className={`inline-block px-2 py-1 rounded-[5px] text-[10px] font-bold ${
-                                r.status === 'completed'
-                                  ? 'bg-[#e7f7ef] text-[#26845c]'
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-block px-2 py-1 rounded-[5px] text-[10px] font-bold ${
+                                  r.status === 'completed'
+                                    ? 'bg-[#e7f7ef] text-[#26845c]'
+                                    : r.status === 'failed_locked'
+                                    ? 'bg-[#fdf2f2] text-[#c0392b] border border-[#f2c8c5]'
+                                    : r.status === 'inprogress'
+                                    ? 'bg-[#eaf1ff] text-[#5576bd]'
+                                    : 'bg-[#fff0e8] text-[#bc7545]'
+                                }`}
+                              >
+                                {r.status === 'completed'
+                                  ? 'Terminé'
+                                  : r.status === 'failed_locked'
+                                  ? `Non validé (${r.attemptsUsed}/${r.maxAttempts})`
+                                  : r.status === 'inprogress' && r.attemptsUsed > 0
+                                  ? `Échec ${r.attemptsUsed}/${r.maxAttempts}`
                                   : r.status === 'inprogress'
-                                  ? 'bg-[#eaf1ff] text-[#5576bd]'
-                                  : 'bg-[#fff0e8] text-[#bc7545]'
-                              }`}
-                            >
-                              {r.status === 'completed'
-                                ? 'Terminé'
-                                : r.status === 'inprogress'
-                                ? 'En cours'
-                                : 'Non commencé'}
-                            </span>
+                                  ? 'En cours'
+                                  : 'Non commencé'}
+                              </span>
+                              {r.reassignmentCount > 0 && (
+                                <span
+                                  className="inline-block px-1.5 py-0.5 rounded bg-[#fff4e6] border border-[#f2d0a7] text-[#9b5b10] text-[10px] font-bold"
+                                  title="Cours déjà réaffecté suite à 2 échecs"
+                                >
+                                  Réaffectation #{r.reassignmentCount}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-right font-mono-tabular">
                             <div className="font-bold text-[#087c78]">
@@ -3076,6 +3284,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     theme: r.theme || 'Connecteo',
                                     courseId: r.courseId,
                                     score: r.score ?? 100,
+                                    timeSpentSeconds: r.courseSeconds || undefined,
                                     completedAt: r.completedAt,
                                     companyName: r.companyName,
                                     bu: r.bu,
@@ -3087,6 +3296,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               >
                                 <Award className="w-3 h-3" />
                                 <span>PDF</span>
+                              </button>
+                            ) : r.status === 'failed_locked' && !isManager && onReassignCourse ? (
+                              <button
+                                type="button"
+                                disabled={reassigningResultKey === r.key}
+                                onClick={async () => {
+                                  setReassigningResultKey(r.key);
+                                  try {
+                                    await onReassignCourse({
+                                      userId: r.profileId || r.userId,
+                                      username: r.username,
+                                      learnerName: r.learnerName,
+                                      learnerEmail: r.learnerEmail,
+                                      learnerBu: r.bu,
+                                      courseId: r.courseId,
+                                      courseTitle: r.courseTitle,
+                                      passingScore: r.passingScore,
+                                      maxAttempts: r.maxAttempts,
+                                    });
+                                  } finally {
+                                    setReassigningResultKey(null);
+                                  }
+                                }}
+                                title="Réaffecter ce cours avec 2 nouvelles tentatives"
+                                className="h-7 px-2.5 rounded bg-[#00afa9] hover:bg-[#087d7a] disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>
+                                  {reassigningResultKey === r.key ? 'Réaffectation...' : 'Réaffecter'}
+                                </span>
                               </button>
                             ) : (
                               <span className="text-[#879296]">—</span>
@@ -3441,7 +3680,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               className="h-9 px-3 rounded-lg border border-[#e5ecee] text-xs bg-white"
             >
               <option value="">Tous les statuts</option>
-              <option value="completed">Terminé</option>
+              <option value="completed">Terminé (réussi)</option>
+              <option value="failed_locked">Non validé (2/2 · Réaffectation requise)</option>
               <option value="inprogress">En cours</option>
               <option value="not_started">Non commencé</option>
             </select>
@@ -3592,6 +3832,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               className={`inline-block px-2 py-0.5 rounded-[5px] text-[10px] font-bold ${
                                 row.status === 'completed'
                                   ? 'bg-[#e7f7ef] text-[#26845c]'
+                                  : row.status === 'failed_locked'
+                                  ? 'bg-[#fdf2f2] text-[#c0392b]'
                                   : row.status === 'inprogress'
                                   ? 'bg-[#eaf1ff] text-[#5576bd]'
                                   : 'bg-[#fff0e8] text-[#bc7545]'
@@ -3599,6 +3841,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             >
                               {row.status === 'completed'
                                 ? 'Terminé'
+                                : row.status === 'failed_locked'
+                                ? 'Non validé (2/2)'
                                 : row.status === 'inprogress'
                                 ? 'En cours'
                                 : 'Non commencé'}
@@ -3727,6 +3971,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         managerName={inspectedProfile ? resolveManagerLabel(inspectedProfile, profiles) : undefined}
         onClose={() => setInspectedProfileId(null)}
         onExtendAccess={(prof) => setExtendingProfile(prof)}
+        onReassignCourse={
+          !isManager && onReassignCourse
+            ? async (item, prof) => {
+                await onReassignCourse({
+                  userId: prof.id,
+                  username: prof.username,
+                  learnerName: prof.full_name || prof.username,
+                  learnerEmail: prof.email ?? null,
+                  learnerBu: prof.bu ?? null,
+                  courseId: item.courseId,
+                  courseTitle: item.courseTitle,
+                  maxAttempts: item.maxAttempts,
+                });
+              }
+            : undefined
+        }
       />
     </div>
   );

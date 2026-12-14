@@ -37,7 +37,7 @@ export interface AchievementExportRow {
   niveau: number;
   duree: string;
   groupName: string;
-  status: 'completed' | 'inprogress' | 'not_started';
+  status: 'completed' | 'inprogress' | 'not_started' | 'failed_locked';
   score: number | null;
   completedAt: string | null;
   platformTimeFormatted?: string;
@@ -131,7 +131,7 @@ export function exportAchievementsExcel(params: {
     const pProgress = progressList.filter(
       (r) => r.user_id === p.id || (p.username && r.user_id === p.username)
     );
-    const completedList = pProgress.filter((r) => r.completed);
+    const completedList = pProgress.filter((r) => r.completed && r.passed !== false);
     const scoredList = completedList.filter((r) => typeof r.score === 'number');
     const avgScore =
       scoredList.length > 0
@@ -279,6 +279,8 @@ export function exportAchievementsExcel(params: {
     r.groupName || '—',
     r.status === 'completed'
       ? 'Terminé'
+      : r.status === 'failed_locked'
+      ? 'Non validé (2/2 · Réaffectation)'
       : r.status === 'inprogress'
       ? 'En cours'
       : 'Non commencé',
@@ -341,10 +343,12 @@ export function exportAchievementsExcel(params: {
           (r.user_id === pt.user_id || (prof?.username && r.user_id === prof.username))
       );
     });
-    const done = partProgs.filter((pr) => pr?.completed).length;
+    const done = partProgs.filter((pr) => pr?.completed && pr?.passed !== false).length;
     const total = g.participants.length;
     const rate = total > 0 ? Math.round((done / total) * 100) : 0;
-    const scored = partProgs.filter((pr) => pr?.completed && typeof pr.score === 'number');
+    const scored = partProgs.filter(
+      (pr) => pr?.completed && pr?.passed !== false && typeof pr.score === 'number'
+    );
     const avg =
       scored.length > 0
         ? Math.round(

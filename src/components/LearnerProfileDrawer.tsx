@@ -1,5 +1,14 @@
-import React from 'react';
-import { X, Download, CheckCircle2, Clock, Building2, CalendarClock } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  X,
+  Download,
+  CheckCircle2,
+  Clock,
+  Building2,
+  CalendarClock,
+  RotateCcw,
+  AlertTriangle,
+} from 'lucide-react';
 import type { Profile } from '../types';
 import { exportLearnerSummaryCsv } from '../lib/exportCsv';
 import { formatHoursToHm, type LearnerMonthlyTimer } from '../lib/learningTimer';
@@ -17,6 +26,10 @@ export interface LearnerAssignmentItem {
   completed: boolean;
   score: number | null;
   completedAt: string | null;
+  attemptsUsed?: number;
+  maxAttempts?: number;
+  reassignmentStatus?: 'reassignment_required' | 'reassigned' | null;
+  reassignmentCount?: number;
 }
 
 interface LearnerProfileDrawerProps {
@@ -26,6 +39,7 @@ interface LearnerProfileDrawerProps {
   managerName?: string;
   onClose: () => void;
   onExtendAccess?: (profile: Profile) => void;
+  onReassignCourse?: (item: LearnerAssignmentItem, profile: Profile) => Promise<void>;
 }
 
 export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
@@ -35,7 +49,10 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
   managerName,
   onClose,
   onExtendAccess,
+  onReassignCourse,
 }) => {
+  const [reassigningId, setReassigningId] = useState<number | null>(null);
+
   if (!profile) return null;
 
   const accessSummary = computeExternalAccessSummary(profile);
@@ -242,47 +259,94 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
             </div>
           ) : (
             <div className="border border-[#e4ecee] rounded-xl overflow-hidden divide-y divide-[#edf3f4]">
-              {items.map((it, idx) => (
-                <div
-                  key={`${it.courseId}-${it.groupName}-${idx}`}
-                  className="p-4 bg-white hover:bg-[#fafcfd] flex items-start justify-between gap-4"
-                >
-                  <div className="min-w-0 space-y-1">
-                    <p className="text-sm font-bold text-[#243238] leading-snug">
-                      {it.courseTitle}
-                    </p>
-                    <p className="text-xs text-[#6f7d81]">
-                      {it.theme} · Niveau {it.niveau} · {it.sourceLabel}
-                      {it.groupName ? ` · Groupe : ${it.groupName}` : ''}
-                    </p>
-                    {it.period && (
-                      <p className="text-[11px] font-mono-tabular text-[#748186]">
-                        Période : {it.period}
-                      </p>
-                    )}
-                  </div>
+              {items.map((it, idx) => {
+                const maxAtt = it.maxAttempts || 2;
+                const usedAtt = it.attemptsUsed || 0;
+                const needsReassign =
+                  !it.completed &&
+                  (it.reassignmentStatus === 'reassignment_required' || usedAtt >= maxAtt);
+                const wasReassigned = Boolean(
+                  it.reassignmentCount && it.reassignmentCount > 0 && !it.completed
+                );
 
-                  <div className="text-right shrink-0 space-y-1">
-                    <div
-                      className={`inline-flex items-center gap-1 text-xs font-bold ${
-                        it.completed ? 'text-[#16a34a]' : 'text-[#d97706]'
-                      }`}
-                    >
-                      {it.completed ? (
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                      ) : (
-                        <Clock className="w-3.5 h-3.5" />
-                      )}
-                      <span>{it.completed ? 'Terminé' : 'En attente'}</span>
-                    </div>
-                    {it.score != null && (
-                      <p className="text-xs font-mono-tabular font-bold text-[#096475]">
-                        Score : {it.score}%
+                return (
+                  <div
+                    key={`${it.courseId}-${it.groupName}-${idx}`}
+                    className={`p-4 flex items-start justify-between gap-4 ${
+                      needsReassign ? 'bg-[#fff9f9]' : 'bg-white hover:bg-[#fafcfd]'
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-sm font-bold text-[#243238] leading-snug">
+                          {it.courseTitle}
+                        </p>
+                        {wasReassigned && (
+                          <span className="px-2 py-0.5 rounded bg-[#fff4e3] text-[#9b5b10] text-[10px] font-bold">
+                            Réaffectation #{(it.reassignmentCount || 0) + (needsReassign ? 0 : 1)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-[#6f7d81]">
+                        {it.theme} · Niveau {it.niveau} · {it.sourceLabel}
+                        {it.groupName ? ` · Groupe : ${it.groupName}` : ''}
                       </p>
-                    )}
+                      {it.period && (
+                        <p className="text-[11px] font-mono-tabular text-[#748186]">
+                          Période : {it.period}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="text-right shrink-0 space-y-1.5">
+                      {it.completed ? (
+                        <div className="inline-flex items-center gap-1 text-xs font-bold text-[#16a34a]">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Validé</span>
+                        </div>
+                      ) : needsReassign ? (
+                        <div className="inline-flex items-center gap-1 text-xs font-bold text-[#b81d24]">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>Non validé ({usedAtt}/{maxAtt})</span>
+                        </div>
+                      ) : usedAtt > 0 ? (
+                        <div className="inline-flex items-center gap-1 text-xs font-bold text-[#b45309]">
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>Échec {usedAtt}/{maxAtt}</span>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center gap-1 text-xs font-bold text-[#d97706]">
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>En attente</span>
+                        </div>
+                      )}
+                      {it.score != null && (
+                        <p className="text-xs font-mono-tabular font-bold text-[#096475]">
+                          Score : {it.score}%
+                        </p>
+                      )}
+                      {needsReassign && onReassignCourse && (
+                        <button
+                          type="button"
+                          disabled={reassigningId === it.courseId}
+                          onClick={async () => {
+                            setReassigningId(it.courseId);
+                            try {
+                              await onReassignCourse(it, profile);
+                            } finally {
+                              setReassigningId(null);
+                            }
+                          }}
+                          className="h-7 px-2.5 rounded-md bg-[#00afa9] hover:bg-[#096475] disabled:opacity-50 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>{reassigningId === it.courseId ? '...' : 'Réaffecter'}</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -290,3 +354,4 @@ export const LearnerProfileDrawer: React.FC<LearnerProfileDrawerProps> = ({
     </div>
   );
 };
+
