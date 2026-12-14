@@ -4,6 +4,7 @@ import type {
   CourseEvaluation,
   CourseNotificationSettings,
   CourseQuizSettings,
+  CourseReassignmentRecord,
   LearningPath,
   UserCategory,
 } from '../types';
@@ -29,6 +30,7 @@ import {
   type SeasonalThemeId,
 } from './platformThemes';
 import {
+  clearLocalQuizAttempt,
   deleteLocalLearningPath,
   getLocalEvaluations,
   getLocalLearningPaths,
@@ -1327,11 +1329,12 @@ export async function saveCourseProgressResilient(
     passed?: boolean | null;
   } | null;
 
-  // Ne jamais rétrograder un cours déjà validé
-  const finalCompleted = Boolean(existingRow?.completed) || isCompleted;
-  const finalPassed = Boolean(existingRow?.passed) || isPassed;
+  // Ne jamais rétrograder un cours déjà validé, et ne jamais marquer validé si passed === false
+  const alreadyPassed = Boolean(existingRow?.completed && existingRow?.passed !== false);
+  const finalCompleted = alreadyPassed || (isCompleted && isPassed);
+  const finalPassed = alreadyPassed || isPassed;
   const finalScore =
-    existingRow?.completed && typeof existingRow.score === 'number'
+    alreadyPassed && typeof existingRow?.score === 'number'
       ? Math.max(existingRow.score, score)
       : score;
 
@@ -2149,6 +2152,295 @@ export async function updateOwnPasswordResilient(params: {
     };
   }
 }
+
+// ---------------------------------------------------------------------------
+// Registre des réaffectations après double échec (synchronisé multi-PC)
+// ---------------------------------------------------------------------------
+
+const REASSIGNMENT_STORAGE_KEY = 'connecteo_reassignment_registry_v1';
+const REASSIGNMENT_SETTINGS_KEY = 'course_reassignment_registry_v1';
+
+function readLocalReassignmentMap(): Record<string, CourseReassignmentRecord> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(REASSIGNMENT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, CourseReassignmentRecord>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalReassignmentMap(map: Record<string, CourseReassignmentRecord>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(REASSIGNMENT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function mergeReassignmentMaps(
+  localMap: Record<string, CourseReassignmentRecord>,
+  remoteMap: Record<string, CourseReassignmentRecord>
+): Record<string, CourseReassignmentRecord> {
+  const merged: Record<string, CourseReassignmentRecord> = { ...localMap };
+  Object.entries(remoteMap).forEach(([k, remoteItem]) => {
+    if (!remoteItem) return;
+    const localItem = merged[k];
+    if (!localItem) {
+      merged[k] = remoteItem;
+      return;
+    }
+    const remoteStamp = remoteItem.reassignedAt || remoteItem.trainerNotifiedAt || '';
+    const localStamp = localItem.reassignedAt || localItem.trainerNotifiedAt || '';
+    merged[k] = remoteStamp >= localStamp ? remoteItem : localItem;
+  });
+  return merged;
+}
+
+export function findMatchingReassignmentRecord(
+  records: CourseReassignmentRecord[],
+  courseId: number,
+  userIdentifiers: Array<string | undefined | null>
+): CourseReassignmentRecord | null {
+  const cleanIds = new Set(
+    userIdentifiers.map((v) => (v || '').trim().toLowerCase()).filter(Boolean)
+  );
+  if (cleanIds.size === 0) return null;
+  return (
+    records.find(
+      (r) =>
+        r.courseId === courseId &&
+        (cleanIds.has(String(r.userId || '').trim().toLowerCase()) ||
+          (r.username && cleanIds.has(r.username.trim().toLowerCase())))
+    ) || null
+  );
+}
+
+export async function fetchCourseReassignmentsResilient(): Promise<CourseReassignmentRecord[]> {
+  const localMap = readLocalReassignmentMap();
+  if (SUPABASE_CONFIG_ERROR) {
+    return Object.values(localMap);
+  }
+  try {
+    const { data, error } = await supabaseClient
+      .from('platform_settings')
+      .select('value')
+      .eq('key', REASSIGNMENT_SETTINGS_KEY)
+      .maybeSingle();
+
+    if (!error && data) {
+      const remoteRecords =
+        ((data as { value?: { records?: Record<string, CourseReassignmentRecord> } } | null)
+          ?.value?.records as Record<string, CourseReassignmentRecord> | undefined) || {};
+      const merged = mergeReassignmentMaps(localMap, remoteRecords);
+      writeLocalReassignmentMap(merged);
+      return Object.values(merged);
+    }
+  } catch {
+    // ignore & fallback local
+  }
+  return Object.values(localMap);
+}
+
+async function persistReassignmentMapResilient(
+  map: Record<string, CourseReassignmentRecord>
+): Promise<void> {
+  writeLocalReassignmentMap(map);
+  if (SUPABASE_CONFIG_ERROR) return;
+  try {
+    await supabaseClient.from('platform_settings').upsert(
+      {
+        key: REASSIGNMENT_SETTINGS_KEY,
+        value: { records: map },
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export async function markCourseReassignmentRequiredResilient(params: {
+  userId: string;
+  username?: string;
+  learnerName: string;
+  learnerEmail?: string | null;
+  learnerBu?: string | null;
+  courseId: number;
+  courseTitle: string;
+  attemptsFailed: number;
+  maxAttempts: number;
+  lastScore: number | null;
+  passingScore: number;
+}): Promise<CourseReassignmentRecord[]> {
+  const currentList = await fetchCourseReassignmentsResilient();
+  const map: Record<string, CourseReassignmentRecord> = {};
+  currentList.forEach((r) => {
+    map[r.key] = r;
+  });
+
+  const existing = findMatchingReassignmentRecord(currentList, params.courseId, [
+    params.userId,
+    params.username,
+  ]);
+  const key = existing?.key || `${params.userId}__${params.courseId}`;
+  const nowIso = new Date().toISOString();
+  const alreadyNotifiedCurrentCycle =
+    existing?.status === 'reassignment_required' &&
+    (!existing.reassignedAt || existing.trainerNotifiedAt > existing.reassignedAt);
+
+  map[key] = {
+    key,
+    userId: params.userId,
+    username: params.username || existing?.username,
+    learnerName: params.learnerName || existing?.learnerName || params.username || params.userId,
+    learnerEmail: params.learnerEmail ?? existing?.learnerEmail ?? null,
+    learnerBu: params.learnerBu ?? existing?.learnerBu ?? null,
+    courseId: params.courseId,
+    courseTitle: params.courseTitle,
+    attemptsFailed: params.attemptsFailed,
+    maxAttempts: params.maxAttempts,
+    lastScore: params.lastScore,
+    passingScore: params.passingScore,
+    status: 'reassignment_required',
+    reassignmentCount: existing?.reassignmentCount || 0,
+    totalFailedCycles: alreadyNotifiedCurrentCycle
+      ? Math.max(1, existing?.totalFailedCycles || 1)
+      : (existing?.totalFailedCycles || 0) + 1,
+    trainerNotifiedAt: nowIso,
+    reassignedAt: existing?.reassignedAt ?? null,
+    reassignedBy: existing?.reassignedBy ?? null,
+  };
+
+  await persistReassignmentMapResilient(map);
+  return Object.values(map);
+}
+
+export async function reassignCourseForLearnerResilient(params: {
+  userId: string;
+  username?: string;
+  learnerName: string;
+  learnerEmail?: string | null;
+  learnerBu?: string | null;
+  courseId: number;
+  courseTitle: string;
+  passingScore?: number;
+  maxAttempts?: number;
+  reassignedBy: string;
+  ensureEnrollment?: boolean;
+  groupName?: string;
+}): Promise<{ ok: boolean; record: CourseReassignmentRecord; error: string | null }> {
+  const nowIso = new Date().toISOString();
+  const currentList = await fetchCourseReassignmentsResilient();
+  const map: Record<string, CourseReassignmentRecord> = {};
+  currentList.forEach((r) => {
+    map[r.key] = r;
+  });
+
+  const existing = findMatchingReassignmentRecord(currentList, params.courseId, [
+    params.userId,
+    params.username,
+  ]);
+  const key = existing?.key || `${params.userId}__${params.courseId}`;
+
+  if (params.username) {
+    clearLocalQuizAttempt(params.username, params.courseId);
+  }
+  clearLocalQuizAttempt(params.userId, params.courseId);
+
+  if (!SUPABASE_CONFIG_ERROR) {
+    // 1. Réinitialiser la progression du cycle courant dans `progress`
+    const idCandidates = Array.from(
+      new Set([params.userId, params.username].filter((v): v is string => Boolean(v)))
+    );
+    for (const candidateId of idCandidates) {
+      const { data: progRow } = await supabaseClient
+        .from('progress')
+        .select('id')
+        .eq('user_id', candidateId)
+        .eq('course_id', params.courseId)
+        .maybeSingle();
+
+      if (progRow && (progRow as { id?: number | string }).id != null) {
+        const resetPayload: Record<string, unknown> = {
+          completed: false,
+          passed: false,
+          attempts_count: 0,
+          score: null,
+          completed_at: null,
+          last_attempt_at: null,
+        };
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const { error: updErr } = await supabaseClient
+            .from('progress')
+            .update(resetPayload)
+            .eq('id', (progRow as { id: number | string }).id);
+          if (!updErr) break;
+          const missingCol = extractMissingColumnName(updErr.message || '');
+          if (missingCol && missingCol in resetPayload) {
+            delete resetPayload[missingCol];
+            continue;
+          }
+          break;
+        }
+      }
+    }
+
+    // 2. S'assurer que l'apprenant est inscrit dans `enrollments` si demandé
+    if (params.ensureEnrollment) {
+      const { data: existingEnroll } = await supabaseClient
+        .from('enrollments')
+        .select('id')
+        .eq('user_id', params.userId)
+        .eq('course_id', params.courseId)
+        .limit(1);
+
+      if (!existingEnroll || existingEnroll.length === 0) {
+        const today = new Date().toISOString().split('T')[0];
+        const in30Days = new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0];
+        await supabaseClient.from('enrollments').insert({
+          user_id: params.userId,
+          course_id: params.courseId,
+          groupe: params.groupName || 'Réaffectation formateur',
+          date_debut: today,
+          date_fin: in30Days,
+        });
+      }
+    }
+  }
+
+  const nextRecord: CourseReassignmentRecord = {
+    key,
+    userId: params.userId,
+    username: params.username || existing?.username,
+    learnerName: params.learnerName || existing?.learnerName || params.username || params.userId,
+    learnerEmail: params.learnerEmail ?? existing?.learnerEmail ?? null,
+    learnerBu: params.learnerBu ?? existing?.learnerBu ?? null,
+    courseId: params.courseId,
+    courseTitle: params.courseTitle,
+    attemptsFailed: 0,
+    maxAttempts: params.maxAttempts || existing?.maxAttempts || 2,
+    lastScore: existing?.lastScore ?? null,
+    passingScore: params.passingScore ?? existing?.passingScore ?? 70,
+    status: 'reassigned',
+    reassignmentCount: (existing?.reassignmentCount || 0) + 1,
+    totalFailedCycles: Math.max(1, existing?.totalFailedCycles || 1),
+    trainerNotifiedAt: existing?.trainerNotifiedAt || nowIso,
+    reassignedAt: nowIso,
+    reassignedBy: params.reassignedBy,
+  };
+
+  map[key] = nextRecord;
+  await persistReassignmentMapResilient(map);
+  return { ok: true, record: nextRecord, error: null };
+}
+
 
 
 
