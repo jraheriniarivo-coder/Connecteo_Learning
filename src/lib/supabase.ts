@@ -58,6 +58,10 @@ ALTER TABLE IF EXISTS public.enrollment_requests DISABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS public.profiles DROP CONSTRAINT IF EXISTS profiles_id_fkey;
 ALTER TABLE IF EXISTS public.profiles ALTER COLUMN id SET DEFAULT gen_random_uuid();
 
+-- Autorise le rôle 'manager' dans la table profiles
+ALTER TABLE IF EXISTS public.profiles DROP CONSTRAINT IF EXISTS profiles_role_check;
+ALTER TABLE IF EXISTS public.profiles ADD CONSTRAINT profiles_role_check CHECK (role IN ('apprenant', 'manager', 'formateur', 'admin'));
+
 -- Colonnes Interne / Externe, société participante, délai d'ouverture et extension congés
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS user_type text DEFAULT 'interne';
 ALTER TABLE IF EXISTS public.profiles ADD COLUMN IF NOT EXISTS company_name text;
@@ -271,7 +275,10 @@ export function formatSupabaseError(message?: string | null): string {
     return `Impossible de joindre le serveur Supabase (${SUPABASE_URL}). Vérifiez dans votre tableau de bord Supabase que le projet est actif et mettez à jour VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY.`;
   }
   if (message.includes('profiles_id_fkey')) {
-    return 'Votre table Supabase `profiles` exige une liaison `auth.users` (contrainte `profiles_id_fkey`). Exécutez `ALTER TABLE public.profiles DROP CONSTRAINT IF EXISTS profiles_id_fkey; ALTER TABLE public.profiles ALTER COLUMN id SET DEFAULT gen_random_uuid();` dans Supabase → SQL Editor.';
+    return 'Votre table Supabase `profiles` exige une liaison `auth.users` (contrainte `profiles_id_fkey`). Exécutez le script SQL dans Supabase → SQL Editor.';
+  }
+  if (message.includes('profiles_role_check')) {
+    return 'La contrainte `profiles_role_check` dans Supabase n’autorise pas encore le rôle `manager`. Exécutez le script SQL mis à jour dans Supabase → SQL Editor.';
   }
   return message;
 }
@@ -567,6 +574,241 @@ export async function syncLocalPasswordsToSupabase(
   return healedIds;
 }
 
+const ROLE_OVERRIDES_STORAGE_KEY = 'connecteo_role_overrides_v1';
+
+function readLocalRoleOverrides(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(ROLE_OVERRIDES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalRoleOverrides(map: Record<string, string>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(ROLE_OVERRIDES_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function fetchRoleOverridesMap(): Promise<Record<string, string>> {
+  const local = readLocalRoleOverrides();
+  if (SUPABASE_CONFIG_ERROR) return local;
+  try {
+    const { data, error } = await supabaseClient
+      .from('platform_settings')
+      .select('value')
+      .eq('key', 'user_roles_v1')
+      .maybeSingle();
+    if (!error && data) {
+      const remote = (data as { value?: { roles?: Record<string, string> } }).value?.roles;
+      if (remote && typeof remote === 'object') {
+        const merged = { ...local, ...remote };
+        writeLocalRoleOverrides(merged);
+        return merged;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return local;
+}
+
+async function syncRoleOverride(
+  identifiers: Array<string | null | undefined>,
+  overrideRole: string | null
+): Promise<void> {
+  const cleanKeys = identifiers
+    .map((k) => (k || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (cleanKeys.length === 0) return;
+
+  const localMap = readLocalRoleOverrides();
+  cleanKeys.forEach((k) => {
+    if (overrideRole) {
+      localMap[k] = overrideRole;
+    } else {
+      delete localMap[k];
+    }
+  });
+  writeLocalRoleOverrides(localMap);
+
+  if (SUPABASE_CONFIG_ERROR) return;
+  try {
+    const { data } = await supabaseClient
+      .from('platform_settings')
+      .select('value')
+      .eq('key', 'user_roles_v1')
+      .maybeSingle();
+    const remoteMap: Record<string, string> = {
+      ...(((data as { value?: { roles?: Record<string, string> } } | null)?.value?.roles) || {}),
+    };
+    cleanKeys.forEach((k) => {
+      if (overrideRole) {
+        remoteMap[k] = overrideRole;
+      } else {
+        delete remoteMap[k];
+      }
+    });
+    await supabaseClient.from('platform_settings').upsert(
+      {
+        key: 'user_roles_v1',
+        value: { roles: remoteMap },
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export async function resolveEffectiveUserRole(
+  identifiers: Array<string | null | undefined>,
+  dbRole?: string | null
+): Promise<string> {
+  const normalizedDb = (dbRole || 'apprenant').trim().toLowerCase();
+  if (normalizedDb !== 'apprenant') return normalizedDb;
+  const map = await fetchRoleOverridesMap();
+  for (const id of identifiers) {
+    const k = (id || '').trim().toLowerCase();
+    if (k && map[k]) {
+      return map[k].trim().toLowerCase();
+    }
+  }
+  return normalizedDb;
+}
+
+export type FirstLoginPasswordMode = 'none' | 'optional' | 'required';
+
+const PWD_FLAGS_STORAGE_KEY = 'connecteo_pwd_flags_v1';
+
+function readLocalPwdFlags(): Record<string, FirstLoginPasswordMode> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(PWD_FLAGS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, FirstLoginPasswordMode>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalPwdFlags(map: Record<string, FirstLoginPasswordMode>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PWD_FLAGS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function fetchPasswordChangeFlagsMap(): Promise<
+  Record<string, FirstLoginPasswordMode>
+> {
+  const local = readLocalPwdFlags();
+  if (SUPABASE_CONFIG_ERROR) return local;
+  try {
+    const { data, error } = await supabaseClient
+      .from('platform_settings')
+      .select('value')
+      .eq('key', 'password_change_flags_v1')
+      .maybeSingle();
+    if (!error && data) {
+      const remote = (
+        data as { value?: { flags?: Record<string, FirstLoginPasswordMode> } }
+      ).value?.flags;
+      if (remote && typeof remote === 'object') {
+        const merged = { ...local, ...remote };
+        writeLocalPwdFlags(merged);
+        return merged;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return local;
+}
+
+export async function syncPasswordChangeFlag(
+  identifiers: Array<string | null | undefined>,
+  mode: FirstLoginPasswordMode
+): Promise<void> {
+  const cleanKeys = identifiers
+    .map((k) => (k || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (cleanKeys.length === 0) return;
+
+  const localMap = readLocalPwdFlags();
+  cleanKeys.forEach((k) => {
+    if (mode === 'none') {
+      delete localMap[k];
+    } else {
+      localMap[k] = mode;
+    }
+  });
+  writeLocalPwdFlags(localMap);
+
+  if (SUPABASE_CONFIG_ERROR) return;
+  try {
+    const { data } = await supabaseClient
+      .from('platform_settings')
+      .select('value')
+      .eq('key', 'password_change_flags_v1')
+      .maybeSingle();
+    const remoteMap: Record<string, FirstLoginPasswordMode> = {
+      ...(((data as { value?: { flags?: Record<string, FirstLoginPasswordMode> } } | null)
+        ?.value?.flags) || {}),
+    };
+    cleanKeys.forEach((k) => {
+      if (mode === 'none') {
+        delete remoteMap[k];
+      } else {
+        remoteMap[k] = mode;
+      }
+    });
+    await supabaseClient.from('platform_settings').upsert(
+      {
+        key: 'password_change_flags_v1',
+        value: { flags: remoteMap },
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export function pickFirstLoginModeFromMap(
+  map: Record<string, FirstLoginPasswordMode>,
+  identifiers: Array<string | null | undefined>
+): FirstLoginPasswordMode {
+  for (const id of identifiers) {
+    const k = (id || '').trim().toLowerCase();
+    if (k && (map[k] === 'required' || map[k] === 'optional')) {
+      return map[k];
+    }
+  }
+  return 'none';
+}
+
+export async function resolveFirstLoginPasswordMode(
+  identifiers: Array<string | null | undefined>
+): Promise<FirstLoginPasswordMode> {
+  const map = await fetchPasswordChangeFlagsMap();
+  return pickFirstLoginModeFromMap(map, identifiers);
+}
+
 /**
  * Crée ou met à jour un profil utilisateur de façon résiliente
  * (génère un UUID si nécessaire, gère les colonnes optionnelles et le fallback Auth si `profiles_id_fkey` est actif).
@@ -584,6 +826,14 @@ export async function saveUserProfileResilient(
   }
 
   const workingPayload: Record<string, unknown> = { ...payload };
+  const requestedFirstLoginMode =
+    workingPayload.first_login_password_mode === 'required' ||
+    workingPayload.first_login_password_mode === 'optional' ||
+    workingPayload.first_login_password_mode === 'none'
+      ? (workingPayload.first_login_password_mode as FirstLoginPasswordMode)
+      : null;
+  delete workingPayload.first_login_password_mode;
+
   let resolvedEditId = editId || null;
 
   // Évite les doublons insensibles à la casse ou les erreurs `42P10` si `username` n'a pas de contrainte UNIQUE
@@ -608,7 +858,11 @@ export async function saveUserProfileResilient(
 
   if (typeof payload.password === 'string' && payload.password.trim()) {
     workingPayload.password = payload.password.trim();
-    workingPayload.password_updated_at = new Date().toISOString();
+    if (requestedFirstLoginMode === 'optional' || requestedFirstLoginMode === 'required') {
+      workingPayload.password_updated_at = null;
+    } else if (!('password_updated_at' in workingPayload)) {
+      workingPayload.password_updated_at = new Date().toISOString();
+    }
     saveLocalCredentialBackup(
       [
         typeof payload.username === 'string' ? payload.username : null,
@@ -619,6 +873,8 @@ export async function saveUserProfileResilient(
   }
 
   let triedAuthProvision = false;
+  let usedRoleConstraintFallback = false;
+  const requestedRole = typeof payload.role === 'string' ? payload.role.trim().toLowerCase() : null;
   const missingColumns: string[] = [];
 
   const requestedExtMeta = {
@@ -689,6 +945,34 @@ export async function saveUserProfileResilient(
         ];
         saveLocalCredentialBackup(pwdIdentifiers, payload.password.trim());
         await syncServerFallbackCredential(pwdIdentifiers, payload.password.trim());
+      }
+
+      const roleOverrideIds = [
+        saved?.id,
+        resolvedEditId,
+        String(workingPayload.id || ''),
+        saved?.username,
+        typeof payload.username === 'string' ? payload.username : null,
+      ];
+      if (usedRoleConstraintFallback && requestedRole === 'manager') {
+        await syncRoleOverride(roleOverrideIds, 'manager');
+        if (saved) saved.role = 'manager';
+      } else if ('role' in payload) {
+        await syncRoleOverride(roleOverrideIds, null);
+      }
+
+      if (requestedFirstLoginMode !== null) {
+        await syncPasswordChangeFlag(
+          [
+            saved?.id,
+            resolvedEditId,
+            String(workingPayload.id || ''),
+            saved?.username,
+            typeof payload.username === 'string' ? payload.username : null,
+            typeof payload.email === 'string' ? payload.email : null,
+          ],
+          requestedFirstLoginMode
+        );
       }
 
       // Si la colonne `password` manque encore dans Supabase mais un e-mail valide et un mot de passe sont fournis,
@@ -805,6 +1089,18 @@ export async function saveUserProfileResilient(
       return { data: null, error: formatSupabaseError(msg) };
     }
 
+    // Si une contrainte `profiles_role_check` rejette encore le rôle `manager`, on enregistre `apprenant` en base
+    // et on synchronise le rôle `manager` via `platform_settings` (`user_roles_v1`) sur tous les PC.
+    if (
+      !usedRoleConstraintFallback &&
+      msg.includes('profiles_role_check') &&
+      String(workingPayload.role || '').toLowerCase() === 'manager'
+    ) {
+      usedRoleConstraintFallback = true;
+      workingPayload.role = 'apprenant';
+      continue;
+    }
+
     const missingCol = extractMissingColumnName(msg);
     if (missingCol && missingCol in workingPayload) {
       missingProfileColumnsCache.add(missingCol);
@@ -845,12 +1141,25 @@ export async function ensureUserProfile(user: {
 
     const existing = Array.isArray(rows) && rows[0] ? rows[0] : null;
     if (existing) {
+      const exRecord = existing as {
+        id: string;
+        username: string;
+        full_name?: string;
+        role?: string;
+        email?: string | null;
+      };
+      const firstLoginMode = await resolveFirstLoginPasswordMode([
+        exRecord.id,
+        exRecord.username,
+        exRecord.email,
+      ]);
       return {
         profile: mergeProfileWithManagerMeta(
           mergeProfileWithTimeMeta(
-            mergeProfileWithLocalExternalMeta(
-              existing as { id: string; username: string; full_name?: string; role?: string }
-            )
+            mergeProfileWithLocalExternalMeta({
+              ...exRecord,
+              first_login_password_mode: firstLoginMode,
+            })
           )
         ),
         error: null,
@@ -1286,6 +1595,9 @@ export async function fetchProfilesLightweight(): Promise<{
     return { data: null, error: { message: SUPABASE_CONFIG_ERROR } };
   }
 
+  const roleOverridesPromise = fetchRoleOverridesMap();
+  const pwdFlagsPromise = fetchPasswordChangeFlagsMap();
+
   let cols = PROFILE_LIGHT_COLUMNS.filter((c) => !missingProfileColumnsCache.has(c));
   for (let attempt = 0; attempt < 16; attempt++) {
     const { data, error } = await supabaseClient
@@ -1294,11 +1606,30 @@ export async function fetchProfilesLightweight(): Promise<{
       .order('full_name', { ascending: true });
 
     if (!error) {
+      const [roleOverrides, pwdFlags] = await Promise.all([
+        roleOverridesPromise,
+        pwdFlagsPromise,
+      ]);
       const sanitized = ((data as unknown as Record<string, unknown>[] | null) || []).map((row) => {
         const { password: rawPwd, ...rest } = row;
+        const rowId = String(rest.id || '').trim().toLowerCase();
+        const rowUsername = String(rest.username || '').trim().toLowerCase();
+        const rowEmail = String(rest.email || '').trim().toLowerCase();
+        const currentRole = String(rest.role || 'apprenant').trim().toLowerCase();
+        const overrideRole =
+          currentRole === 'apprenant'
+            ? roleOverrides[rowId] || roleOverrides[rowUsername] || null
+            : null;
+        const firstLoginMode = pickFirstLoginModeFromMap(pwdFlags, [
+          rowId,
+          rowUsername,
+          rowEmail,
+        ]);
         return {
           ...rest,
+          ...(overrideRole ? { role: overrideRole } : {}),
           has_password: Boolean(typeof rawPwd === 'string' && rawPwd.trim().length > 0),
+          first_login_password_mode: firstLoginMode,
         };
       });
       return {
@@ -1755,6 +2086,10 @@ export async function updateOwnPasswordResilient(params: {
 
     saveLocalCredentialBackup(identifiers, cleanNew);
     await syncServerFallbackCredential(identifiers, cleanNew);
+    await syncPasswordChangeFlag(
+      [matchedProfile?.id, cleanUser, matchedProfile?.username, matchedProfile?.email],
+      'none'
+    );
 
     if (!matchedProfile) {
       const defaultRole =
@@ -1770,6 +2105,7 @@ export async function updateOwnPasswordResilient(params: {
         full_name: cleanUser,
         role: defaultRole,
         password: cleanNew,
+        first_login_password_mode: 'none',
       });
       if (createErr) {
         return { ok: false, error: createErr };

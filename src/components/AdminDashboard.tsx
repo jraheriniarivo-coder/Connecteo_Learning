@@ -2480,6 +2480,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   : 'MDP serveur à définir'}
                               </div>
                             )}
+                            {p.first_login_password_mode === 'required' && (
+                              <div className="text-[10px] font-sans font-semibold text-[#9b5b10] mt-0.5">
+                                Modif. MDP requise (1ʳᵉ co.)
+                              </div>
+                            )}
+                            {p.first_login_password_mode === 'optional' && (
+                              <div className="text-[10px] font-sans font-semibold text-[#087c78] mt-0.5">
+                                Modif. MDP proposée (1ʳᵉ co.)
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-[#5d6c71]">
                             <div>{[p.bu, p.fonction].filter(Boolean).join(' · ') || '—'}</div>

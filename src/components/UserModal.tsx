@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Building2, CalendarClock, PlusCircle, X } from 'lucide-react';
+import { Building2, CalendarClock, Eye, EyeOff, KeyRound, PlusCircle, X } from 'lucide-react';
 import type { Profile, UserCategory, UserRole } from '../types';
 import {
+  type FirstLoginPasswordMode,
   saveLocalCredentialBackup,
   saveUserProfileResilient,
   SUPABASE_PERMISSIONS_SQL,
@@ -37,6 +38,9 @@ export const UserModal: React.FC<UserModalProps> = ({
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [firstLoginPasswordMode, setFirstLoginPasswordMode] =
+    useState<FirstLoginPasswordMode>('optional');
   const [matricule, setMatricule] = useState('');
   const [bu, setBu] = useState('');
   const [fonction, setFonction] = useState('');
@@ -63,11 +67,13 @@ export const UserModal: React.FC<UserModalProps> = ({
     setErrorMsg('');
     setSchemaWarningCols([]);
     setCopiedSql(false);
+    setShowPassword(false);
     if (editingUser) {
       setFullName(editingUser.full_name || '');
       setUsername(editingUser.username || '');
       setEmail(editingUser.email || '');
       setPassword('');
+      setFirstLoginPasswordMode(editingUser.first_login_password_mode || 'none');
       setMatricule(editingUser.matricule || '');
       setBu(editingUser.bu || '');
       setFonction(editingUser.fonction || '');
@@ -117,6 +123,7 @@ export const UserModal: React.FC<UserModalProps> = ({
       setUsername('');
       setEmail('');
       setPassword('');
+      setFirstLoginPasswordMode('optional');
       setMatricule('');
       setBu('');
       setFonction('');
@@ -234,6 +241,7 @@ export const UserModal: React.FC<UserModalProps> = ({
     if (password.trim()) {
       payload.password = password.trim();
     }
+    payload.first_login_password_mode = firstLoginPasswordMode;
 
     const { error, missingColumns } = await saveUserProfileResilient(
       payload,
@@ -409,13 +417,32 @@ export const UserModal: React.FC<UserModalProps> = ({
                   ? '(laisser vide pour conserver)'
                   : '(recommandé pour un accès tiers)'}
               </label>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm focus:outline-none focus:border-[#00afa9]"
-              />
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-10 pl-3 pr-10 rounded-lg border border-[#dce7e9] text-sm focus:outline-none focus:border-[#00afa9]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={
+                    showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'
+                  }
+                  title={
+                    showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'
+                  }
+                  className="absolute inset-y-0 right-0 px-3 flex items-center text-[#71818a] hover:text-[#096475] cursor-pointer"
+                >
+                  {showPassword ? (
+                    <EyeOff className="w-4 h-4" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
               {editingUser && editingUser.has_password === false && !password.trim() && (
                 <p className="text-[10.5px] font-semibold text-[#b26a19] mt-1">
                   Aucun mot de passe enregistré sur le serveur pour ce compte. Saisissez-en un ici pour autoriser la connexion depuis n&apos;importe quel PC.
@@ -440,6 +467,56 @@ export const UserModal: React.FC<UserModalProps> = ({
                 className="w-full h-10 px-3 rounded-lg border border-[#dce7e9] text-sm focus:outline-none focus:border-[#00afa9]"
               />
             </div>
+          </div>
+
+          {/* Option de modification du mot de passe à la première connexion */}
+          <div className="p-3.5 rounded-xl border border-[#dce7e9] bg-[#f8fbfb] space-y-2.5">
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={firstLoginPasswordMode !== 'none'}
+                onChange={(e) =>
+                  setFirstLoginPasswordMode(e.target.checked ? 'optional' : 'none')
+                }
+                className="w-4 h-4 mt-0.5 accent-[#00afa9] rounded cursor-pointer"
+              />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#096475]">
+                  <KeyRound className="w-3.5 h-3.5 text-[#00afa9] shrink-0" />
+                  <span>Modifier le mot de passe à la première connexion</span>
+                </div>
+                <p className="text-[11px] text-[#64767e] mt-0.5 leading-relaxed">
+                  L&apos;utilisateur sera invité dès sa connexion à définir son mot de passe personnel.
+                </p>
+              </div>
+            </label>
+
+            {firstLoginPasswordMode !== 'none' && (
+              <div className="pl-6 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFirstLoginPasswordMode('optional')}
+                  className={`h-8 px-3 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
+                    firstLoginPasswordMode === 'optional'
+                      ? 'bg-[#e8f8f6] border-[#00afa9] text-[#087c78]'
+                      : 'bg-white border-[#dce7e9] text-[#5d6c71] hover:bg-[#f4f7f8]'
+                  }`}
+                >
+                  Proposer (bouton « Plus tard »)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFirstLoginPasswordMode('required')}
+                  className={`h-8 px-3 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
+                    firstLoginPasswordMode === 'required'
+                      ? 'bg-[#fff3e3] border-[#e4a657] text-[#9b5b10]'
+                      : 'bg-white border-[#dce7e9] text-[#5d6c71] hover:bg-[#f4f7f8]'
+                  }`}
+                >
+                  Obligatoire avant accès au portail
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">

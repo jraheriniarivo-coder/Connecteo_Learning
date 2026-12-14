@@ -117,6 +117,7 @@ export interface Profile {
   last_active_at?: string | null;
   password_updated_at?: string | null;
   has_password?: boolean;
+  first_login_password_mode?: 'none' | 'optional' | 'required';
 }
 
 export interface GroupParticipant {

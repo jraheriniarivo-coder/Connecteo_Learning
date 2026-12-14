@@ -130,6 +130,10 @@ export default function App() {
   const [learningPaths, setLearningPaths] = useState<LearningPath[]>([]);
   const [evaluations, setEvaluations] = useState<CourseEvaluation[]>([]);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [firstLoginPromptMode, setFirstLoginPromptMode] = useState<
+    'optional' | 'required' | null
+  >(null);
+  const [transientLoginSecret, setTransientLoginSecret] = useState<string | null>(null);
 
   const [loadingData, setLoadingData] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
@@ -178,6 +182,29 @@ export default function App() {
     sessionKeyMarked: '',
   });
   const loadInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+
+  const maybeTriggerFirstLoginPasswordPrompt = useCallback((profile?: Profile | null) => {
+    if (!profile) return;
+    const mode = profile.first_login_password_mode;
+    if (mode === 'required') {
+      setFirstLoginPromptMode('required');
+      setChangePasswordOpen(true);
+      return;
+    }
+    if (mode === 'optional') {
+      const snoozeKey = `connecteo_first_login_snoozed_${(profile.username || '').trim().toLowerCase()}`;
+      let snoozed = false;
+      try {
+        snoozed = sessionStorage.getItem(snoozeKey) === '1';
+      } catch {
+        snoozed = false;
+      }
+      if (!snoozed) {
+        setFirstLoginPromptMode('optional');
+        setChangePasswordOpen(true);
+      }
+    }
+  }, []);
 
   const loadAllData = useCallback(async (activeUser: UserSession | null) => {
     if (!activeUser) return;
@@ -265,6 +292,7 @@ export default function App() {
           setProfiles(learnerProfiles);
 
           if (currentProfile) {
+            maybeTriggerFirstLoginPasswordPrompt(currentProfile);
             setUser((prev) => {
               if (!prev) return prev;
               const nextUser: UserSession = {
@@ -464,6 +492,7 @@ export default function App() {
         }
 
         if (currentProfile) {
+          maybeTriggerFirstLoginPasswordPrompt(currentProfile);
           setUser((prev) => {
             if (!prev) return prev;
             const nextUser: UserSession = {
@@ -839,8 +868,10 @@ export default function App() {
     }
   };
 
-  const handleLogin = (loggedUser: UserSession) => {
+  const handleLogin = (loggedUser: UserSession, enteredSecret?: string) => {
     sessionStorage.setItem('sessionUser', JSON.stringify(loggedUser));
+    setTransientLoginSecret(enteredSecret || null);
+    setFirstLoginPromptMode(null);
     setUser(loggedUser);
     setWorkspaceMode(
       loggedUser.role === 'admin' ||
@@ -856,6 +887,9 @@ export default function App() {
 
   const handleLogout = () => {
     sessionStorage.removeItem('sessionUser');
+    setTransientLoginSecret(null);
+    setFirstLoginPromptMode(null);
+    setChangePasswordOpen(false);
     setUser(null);
     setPlayingCourse(null);
   };
@@ -1090,6 +1124,25 @@ export default function App() {
           [(row.username || '').trim(), (row.email || '').trim()],
           row.password.trim()
         );
+      }
+      const rawFirstLogin = (
+        row.first_login_change ||
+        row.first_login_password_mode ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      if (rawFirstLogin === 'obligatoire' || rawFirstLogin === 'required') {
+        payload.first_login_password_mode = 'required';
+      } else if (rawFirstLogin === 'non' || rawFirstLogin === 'none' || rawFirstLogin === 'false') {
+        payload.first_login_password_mode = 'none';
+      } else if (
+        rawFirstLogin === 'oui' ||
+        rawFirstLogin === 'optional' ||
+        rawFirstLogin === 'true' ||
+        (row.password && row.password.trim())
+      ) {
+        payload.first_login_password_mode = 'optional';
       }
       const { data: savedRow, error } = await saveUserProfileResilient(payload);
       if (error) {
@@ -1600,7 +1653,36 @@ export default function App() {
         open={changePasswordOpen}
         username={user.username}
         userName={user.name}
-        onClose={() => setChangePasswordOpen(false)}
+        firstLoginMode={firstLoginPromptMode}
+        initialCurrentPassword={transientLoginSecret}
+        onPasswordChanged={() => {
+          setTransientLoginSecret(null);
+          setFirstLoginPromptMode(null);
+          setProfiles((prev) =>
+            prev.map((prof) =>
+              prof.username.toLowerCase() === user.username.toLowerCase()
+                ? { ...prof, first_login_password_mode: 'none', has_password: true }
+                : prof
+            )
+          );
+        }}
+        onDismissLater={() => {
+          try {
+            sessionStorage.setItem(
+              `connecteo_first_login_snoozed_${user.username.trim().toLowerCase()}`,
+              '1'
+            );
+          } catch {
+            // ignore
+          }
+          setFirstLoginPromptMode(null);
+          setChangePasswordOpen(false);
+        }}
+        onLogout={handleLogout}
+        onClose={() => {
+          setFirstLoginPromptMode(null);
+          setChangePasswordOpen(false);
+        }}
       />
     </div>
   );

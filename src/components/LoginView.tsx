@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
 import type { UserCategory, UserRole, UserSession } from '../types';
 import {
   getLocalCredentialBackup,
   healProfilePasswordInSupabase,
+  resolveEffectiveUserRole,
   supabaseClient,
   verifyServerFallbackCredential,
 } from '../lib/supabase';
@@ -13,7 +15,7 @@ import type { SeasonalThemeId } from '../lib/platformThemes';
 import { ThemeOverlay, ThemeTopRibbon } from './ThemeOverlay';
 
 interface LoginViewProps {
-  onLogin: (user: UserSession) => void;
+  onLogin: (user: UserSession, enteredSecret?: string) => void;
   seasonalTheme?: SeasonalThemeId;
   reducedMotion?: boolean;
 }
@@ -102,6 +104,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [forgotInfo, setForgotInfo] = useState(false);
@@ -184,14 +187,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
       const identifiers = [u, profileRecord?.username, profileRecord?.email];
 
       if (profileRecord) {
-        const resolvedRole = normalizeUserRole(profileRecord.role);
+        const effectiveRoleStr = await resolveEffectiveUserRole(
+          [profileRecord.id, profileRecord.username, u],
+          profileRecord.role
+        );
+        const resolvedRole = normalizeUserRole(effectiveRoleStr);
         const serverPwd =
           typeof profileRecord.password === 'string' ? profileRecord.password.trim() : '';
 
         // 1a. Mot de passe enregistré en base Supabase (`profiles.password`) -> fonctionne sur tous les PC
         if (serverPwd.length > 0) {
           if (serverPwd === p || profileRecord.password === password) {
-            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole), p);
             return;
           }
           // Vérifie si une mise à jour récente a été enregistrée côté `platform_settings`
@@ -200,7 +207,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             if (profileRecord.id) {
               void healProfilePasswordInSupabase(profileRecord.id, identifiers, p);
             }
-            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole), p);
             return;
           }
           setError('Identifiant ou mot de passe incorrect.');
@@ -213,7 +220,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           if (profileRecord.id) {
             void healProfilePasswordInSupabase(profileRecord.id, identifiers, p);
           }
-          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole), p);
           return;
         }
 
@@ -233,7 +240,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             if (profileRecord.id) {
               void healProfilePasswordInSupabase(profileRecord.id, identifiers, p);
             }
-            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+            onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole), p);
             return;
           }
         }
@@ -244,13 +251,13 @@ export const LoginView: React.FC<LoginViewProps> = ({
           if (profileRecord.id) {
             void healProfilePasswordInSupabase(profileRecord.id, identifiers, p);
           }
-          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole), p);
           return;
         }
 
         // 1e. Fallback universel multi-PC via le matricule du profil (tous rôles si mot de passe serveur non défini)
         if (profileRecord.matricule && profileRecord.matricule.trim() === p) {
-          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole));
+          onLogin(buildUserSessionFromRecord(profileRecord, resolvedRole), p);
           return;
         }
       } else {
@@ -269,7 +276,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   role: fallbackDemo.role,
                 },
                 fallbackDemo.role
-              )
+              ),
+              p
             );
             return;
           }
@@ -295,7 +303,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
               buildUserSessionFromRecord(
                 { username: u, email: u, full_name: metaName, role: metaRole },
                 metaRole
-              )
+              ),
+              p
             );
             return;
           }
@@ -317,7 +326,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   role: localFound.role,
                 },
             localFound.role
-          )
+          ),
+          p
         );
         return;
       }
@@ -429,16 +439,35 @@ export const LoginView: React.FC<LoginViewProps> = ({
               >
                 Mot de passe
               </label>
-              <input
-                id="login-password"
-                type="password"
-                required
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full h-11 px-3.5 rounded-lg border border-[#e5ecee] bg-[#f6f9fa] text-[#172b36] text-[13px] focus:outline-none focus:border-[#00afa9] focus:bg-white focus:ring-3 focus:ring-[#00afa9]/15 transition-all"
-              />
+              <div className="relative">
+                <input
+                  id="login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-11 pl-3.5 pr-10 rounded-lg border border-[#e5ecee] bg-[#f6f9fa] text-[#172b36] text-[13px] focus:outline-none focus:border-[#00afa9] focus:bg-white focus:ring-3 focus:ring-[#00afa9]/15 transition-all"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={
+                    showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'
+                  }
+                  title={
+                    showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'
+                  }
+                  className="absolute inset-y-0 right-0 px-3 flex items-center text-[#71818a] hover:text-[#096475] cursor-pointer"
+                >
+                  {showPassword ? (
+                    <EyeOff className="w-4 h-4" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
             </div>
 
             <div className="flex justify-end">
